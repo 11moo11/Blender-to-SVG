@@ -19,7 +19,7 @@ class Material:
     albedo: np.ndarray  # linear RGB that lights multiply
     emission: np.ndarray  # linear RGB added regardless of lights
     see_through: bool = False  # may have parts that let the view and light past
-    glossy: bool = False  # a Principled shader, which adds a little sheen
+    sheen: float = 0.0  # what a Principled shader adds under plain white light
 
 
 @dataclass
@@ -80,13 +80,25 @@ def can_be_see_through(mat):
     return False
 
 
+def sheen_of(mat):
+    """How much white a Principled shader reflects on top of its colour, seen head on."""
+    for node in shader_nodes(mat.node_tree):
+        if node.type == "BSDF_PRINCIPLED":
+            def value(name, assumed):
+                socket = node.inputs[name]
+                return assumed if socket.is_linked else socket.default_value
+            strength = 0.08 * value("Specular IOR Level", 0.5) * (1 - value("Metallic", 0.0))
+            return strength - 0.026 * value("Roughness", 0.5) ** 3 * strength / 0.04
+    return 0.0
+
+
 def material_info(mat, warnings):
     if mat is None:
         return Material("default", np.full(3, 0.8), np.zeros(3))
     albedo = np.array(mat.diffuse_color[:3])
     emission = np.zeros(3)
     see_through = can_be_see_through(mat)
-    glossy = see_through and any(n.type == "BSDF_PRINCIPLED" for n in shader_nodes(mat.node_tree))
+    sheen = sheen_of(mat) if see_through else 0.0
     if see_through:
         warnings = set()  # its colour is taken from a render, not read from the nodes
     node = None
@@ -115,7 +127,7 @@ def material_info(mat, warnings):
             emission = color_of(node.inputs["Emission Color"]) * strength
     else:
         warnings.add("Material '%s' has an unsupported shader; its viewport colour is used" % mat.name)
-    return Material(mat.name, albedo, emission, see_through, glossy)
+    return Material(mat.name, albedo, emission, see_through, sheen)
 
 
 def _newell_normal(points):

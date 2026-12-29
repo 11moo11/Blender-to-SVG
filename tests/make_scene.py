@@ -178,15 +178,24 @@ def build_cutout():
     picture.pixels.foreach_set(pixels.ravel())
     picture.pack()
 
+    # Diffuse mixed with Transparent by the picture's alpha: no highlights to
+    # leave out, so the export can be held closely against the render.
     mat = bpy.data.materials.new("card")
     mat.use_nodes = True
     nodes = mat.node_tree.nodes
+    nodes.clear()
     texture = nodes.new("ShaderNodeTexImage")
     texture.image = picture
-    shader = nodes["Principled BSDF"]
-    mat.node_tree.links.new(texture.outputs["Color"], shader.inputs["Base Color"])
-    mat.node_tree.links.new(texture.outputs["Alpha"], shader.inputs["Alpha"])
-    shader.inputs["Roughness"].default_value = 1.0
+    clear = nodes.new("ShaderNodeBsdfTransparent")
+    diffuse = nodes.new("ShaderNodeBsdfDiffuse")
+    mix = nodes.new("ShaderNodeMixShader")
+    output = nodes.new("ShaderNodeOutputMaterial")
+    link = mat.node_tree.links.new
+    link(texture.outputs["Color"], diffuse.inputs["Color"])
+    link(texture.outputs["Alpha"], mix.inputs["Fac"])
+    link(clear.outputs[0], mix.inputs[1])
+    link(diffuse.outputs[0], mix.inputs[2])
+    link(mix.outputs[0], output.inputs["Surface"])
 
     bpy.ops.mesh.primitive_plane_add(size=3.6, location=(-0.3, -0.8, 1.9), rotation=(math.radians(90), 0, 0))
     card = bpy.context.object

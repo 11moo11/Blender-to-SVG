@@ -23,7 +23,6 @@ TOLERANCE = 0.7  # how far an outline may stray, in pixels of the export
 SOFT = 0.12  # share of half-solid pixels from which edges are smoothed
 SAMPLES = 64
 MAX_POINTS = 2000  # per object, so a grainy texture cannot stall the export
-SPECULAR = 0.04  # what a Principled shader adds to its colour under plain white light
 
 
 def apply(context, camera, faces, copies, warnings):
@@ -135,8 +134,7 @@ def trace_object(context, camera, instances, warnings):
     weight = alpha[solid].sum()
     emission = black[..., :3][solid].sum(axis=0) / max(black[..., 3][solid].sum(), 1e-9)
     albedo = white[..., :3][solid].sum(axis=0) / weight - emission
-    if material.glossy:
-        albedo = albedo - SPECULAR
+    albedo = (albedo - material.sheen) / (1 - material.sheen)
     cut = Material(material.name, np.clip(albedo, 0, 1), np.maximum(emission, 0))
 
     verts, triangles = geometry.arrangement(loops, [])
