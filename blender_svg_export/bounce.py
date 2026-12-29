@@ -20,8 +20,8 @@ MAX_PIXELS = 1400  # per surface, for fitting
 FLAT = 5 / 255  # change in colour too small to need a gradient
 FAINT = 3 / 255  # another gradient must add at least this much
 BIG = 0.03  # share of the frame from which a surface gets extra gradients
-LAYERS = 3  # most gradients stacked on one surface
-SMOOTH = 100  # bounced light has no sharp bands, so its stops are smoothed harder
+LAYERS = 2  # most gradients stacked on one surface
+SMOOTH = 200  # bounced light has no sharp bands, so its stops are smoothed harder
 PULL = 0.004  # how firmly the first gradient keeps the surface's hue
 
 
