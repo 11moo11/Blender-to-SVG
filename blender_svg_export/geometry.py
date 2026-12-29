@@ -1,0 +1,197 @@
+"""Camera projection, clipping, the 2D planar arrangement and region outlines."""
+
+import numpy as np
+from mathutils import Vector
+from mathutils.geometry import delaunay_2d_cdt
+
+# Clip planes in homogeneous clip space: dot(plane, (x, y, z, w)) >= 0 is inside.
+FRUSTUM = np.array([
+    (1, 0, 0, 1), (-1, 0, 0, 1), (0, 1, 0, 1),
+    (0, -1, 0, 1), (0, 0, 1, 1), (0, 0, -1, 1)], dtype=float)
+
+
+class Camera:
+    def __init__(self, matrix, width, height):
+        self.matrix = np.array(matrix, dtype=float)  # projection @ view
+        self.inverse = np.linalg.inv(self.matrix)
+        self.width = width
+        self.height = height
+
+    def clip_space(self, points):
+        p = np.asarray(points, dtype=float).reshape(-1, 3)
+        return p @ self.matrix[:, :3].T + self.matrix[:, 3]
+
+    def screen(self, clip):
+        ndc = clip[:, :2] / clip[:, 3:4]
+        return np.column_stack(((ndc[:, 0] + 1) * 0.5 * self.width, (1 - ndc[:, 1]) * 0.5 * self.height))
+
+    def rays(self, pixels):
+        """World-space ray origin and direction for each pixel position (N, 2)."""
+        p = np.asarray(pixels, dtype=float).reshape(-1, 2)
+        ndc = np.column_stack((2 * p[:, 0] / self.width - 1, 1 - 2 * p[:, 1] / self.height))
+        ends = []
+        for z in (-1.0, 1.0):
+            h = np.column_stack((ndc, np.full(len(p), z), np.ones(len(p))))
+            world = h @ self.inverse.T
+            ends.append(world[:, :3] / world[:, 3:4])
+        direction = ends[1] - ends[0]
+        direction /= np.linalg.norm(direction, axis=1, keepdims=True)
+        return ends[0], direction
+
+    def on_plane(self, pixels, normal, offset):
+        """Where each pixel's ray meets the plane dot(normal, p) = offset, and the distance."""
+        origin, direction = self.rays(pixels)
+        normal = np.asarray(normal, dtype=float)
+        denom = direction @ normal
+        denom = np.where(np.abs(denom) < 1e-12, 1e-12, denom)
+        t = (offset - origin @ normal) / denom
+        return origin + direction * t[:, None], t
+
+    def polygon(self, points):
+        """Project a 3D polygon, clipped to the view. Returns (M, 2) pixels or None."""
+        verts = list(self.clip_space(points))
+        for plane in FRUSTUM:
+            if not verts:
+                return None
+            distance = [float(plane @ v) for v in verts]
+            if min(distance) >= 0:
+                continue
+            kept = []
+            for i, a in enumerate(verts):
+                b = verts[(i + 1) % len(verts)]
+                da, db = distance[i], distance[(i + 1) % len(verts)]
+                if da >= 0:
+                    kept.append(a)
+                if (da >= 0) != (db >= 0):
+                    kept.append(a + (b - a) * (da / (da - db)))
+            verts = kept
+        if len(verts) < 3:
+            return None
+        return self.screen(np.array(verts))
+
+    def segment(self, a, b):
+        verts = self.clip_space([a, b])
+        start, end = 0.0, 1.0
+        for plane in FRUSTUM:
+            da, db = float(plane @ verts[0]), float(plane @ verts[1])
+            if da < 0 and db < 0:
+                return None
+            if da < 0:
+                start = max(start, da / (da - db))
+            elif db < 0:
+                end = min(end, da / (da - db))
+        if start >= end:
+            return None
+        delta = verts[1] - verts[0]
+        return self.screen(np.array([verts[0] + delta * start, verts[0] + delta * end]))
+
+
+def signed_area(points):
+    x, y = points[:, 0], points[:, 1]
+    return 0.5 * float(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1)))
+
+
+def arrangement(polygons, segments):
+    """Cut the plane along every polygon edge and segment.
+
+    Returns vertices (N, 2), triangles, and for each triangle the indices of the
+    polygons that contain it.
+    """
+    verts, faces, edges = [], [], []
+    for polygon in polygons:
+        if signed_area(polygon) < 0:
+            polygon = polygon[::-1]
+        start = len(verts)
+        verts.extend(Vector((float(x), float(y))) for x, y in polygon)
+        faces.append(list(range(start, len(verts))))
+    for segment in segments:
+        start = len(verts)
+        verts.extend(Vector((float(x), float(y))) for x, y in segment)
+        edges.append((start, start + 1))
+    out_verts, _, triangles, _, _, origins = delaunay_2d_cdt(verts, edges, faces, 0, 1e-3, True)
+    points = np.array([(v.x, v.y) for v in out_verts], dtype=float)
+    fixed = []
+    for tri in triangles:
+        a, b, c = (points[i] for i in tri)
+        cross = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+        fixed.append(tuple(tri) if cross >= 0 else (tri[0], tri[2], tri[1]))
+    return points, fixed, origins
+
+
+def outline(points, triangles):
+    """Closed boundary loops of a set of counter-clockwise triangles."""
+    edges = set()
+    for a, b, c in triangles:
+        edges.update(((a, b), (b, c), (c, a)))
+    following = {}
+    for a, b in edges:
+        if (b, a) not in edges:
+            following.setdefault(a, []).append(b)
+    loops = []
+    while following:
+        start = next(iter(following))
+        loop, current = [start], start
+        while True:
+            options = following.get(current)
+            if not options:
+                break
+            nxt = options.pop()
+            if not options:
+                del following[current]
+            if nxt == start:
+                break
+            loop.append(nxt)
+            current = nxt
+        loop = _simplify(points[loop])
+        if len(loop) >= 3:
+            loops.append(loop)
+    return loops
+
+
+def _simplify(loop, tolerance=0.02):
+    """Drop points that sit on a straight line between their neighbours."""
+    keep = list(loop)
+    i = 0
+    while len(keep) > 3 and i < len(keep):
+        a, b, c = keep[i - 1], keep[i], keep[(i + 1) % len(keep)]
+        ac = c - a
+        length = float(np.hypot(*ac))
+        ab = b - a
+        distance = abs(ac[0] * ab[1] - ac[1] * ab[0]) / length if length > 1e-9 else float(np.hypot(*ab))
+        if distance < tolerance:
+            del keep[i]
+        else:
+            i += 1
+    return np.array(keep)
+
+
+def crossing_segment(points_a, normal_a, points_b, normal_b):
+    """The 3D line where two faces pass through each other, or None."""
+    direction = normal_a.cross(normal_b)
+    if direction.length < 1e-6:
+        return None
+    direction.normalize()
+
+    def intervals(points, normal, other_point):
+        heights = [(p - other_point).dot(normal) for p in points]
+        if min(heights) > -1e-5 or max(heights) < 1e-5:
+            return [], None
+        hits = []
+        for i, a in enumerate(points):
+            j = (i + 1) % len(points)
+            if (heights[i] > 0) != (heights[j] > 0):
+                p = a.lerp(points[j], heights[i] / (heights[i] - heights[j]))
+                hits.append((p.dot(direction), p))
+        hits.sort(key=lambda h: h[0])
+        return [(hits[k], hits[k + 1]) for k in range(0, len(hits) - 1, 2)], hits
+
+    first, _ = intervals(points_a, normal_b, points_b[0])
+    second, _ = intervals(points_b, normal_a, points_a[0])
+    result = []
+    for a0, a1 in first:
+        for b0, b1 in second:
+            low = a0 if a0[0] > b0[0] else b0
+            high = a1 if a1[0] < b1[0] else b1
+            if high[0] - low[0] > 1e-5:
+                result.append((low[1], high[1]))
+    return result

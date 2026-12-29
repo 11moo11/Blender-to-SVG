@@ -1,0 +1,99 @@
+"""A small stage: floor, back wall, flat cut-out shapes, one spot and one point light."""
+
+import math
+
+import bpy
+from mathutils import Vector
+
+
+def material(name, color):
+    mat = bpy.data.materials.new(name)
+    mat.use_nodes = True
+    nodes = mat.node_tree.nodes
+    nodes.clear()
+    shader = nodes.new("ShaderNodeBsdfDiffuse")
+    shader.inputs["Color"].default_value = (*color, 1)
+    output = nodes.new("ShaderNodeOutputMaterial")
+    mat.node_tree.links.new(shader.outputs[0], output.inputs["Surface"])
+    return mat
+
+
+def shape(name, points, mat):
+    mesh = bpy.data.meshes.new(name)
+    mesh.from_pydata(points, [], [list(range(len(points)))])
+    mesh.materials.append(mat)
+    obj = bpy.data.objects.new(name, mesh)
+    bpy.context.collection.objects.link(obj)
+    return obj
+
+
+def aim(obj, target):
+    obj.rotation_euler = (Vector(target) - obj.location).to_track_quat("-Z", "Y").to_euler()
+
+
+def light(name, kind, location, color, energy, target=None, **settings):
+    data = bpy.data.lights.new(name, kind)
+    data.color, data.energy = color, energy
+    data.shadow_soft_size = 0.0
+    for key, value in settings.items():
+        setattr(data, key, value)
+    obj = bpy.data.objects.new(name, data)
+    obj.location = location
+    bpy.context.collection.objects.link(obj)
+    if target:
+        aim(obj, target)
+    return obj
+
+
+def build(view_transform="Standard"):
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+
+    paper = material("paper", (0.75, 0.55, 0.3))
+    red = material("red", (0.6, 0.04, 0.02))
+    ink = material("ink", (0.02, 0.02, 0.03))
+    teal = material("teal", (0.03, 0.25, 0.3))
+
+    shape("floor", [(-7, -6, 0), (7, -6, 0), (7, 3, 0), (-7, 3, 0)], paper)
+    shape("wall", [(-7, 3, 0), (7, 3, 0), (7, 3, 7), (-7, 3, 7)], teal)
+    # A jagged cut-out arm, a concave star and a leaning triangle.
+    shape("arm", [(x, 0.5, z) for x, z in (
+        (-2.6, 0), (-1.5, 0), (-1.3, 1.6), (-0.4, 2.6), (-0.7, 2.9), (-1.2, 2.4), (-1.2, 3.4),
+        (-1.6, 3.4), (-1.7, 2.4), (-2.0, 3.2), (-2.4, 3.0), (-2.1, 2.1), (-2.9, 2.4), (-3.0, 2.0),
+        (-2.4, 1.5))], ink)
+    star = []
+    for i in range(10):
+        radius = 0.9 if i % 2 == 0 else 0.4
+        angle = math.pi / 2 + i * math.pi / 5
+        star.append((1.6 + radius * math.cos(angle), 1.2, 2.3 + radius * math.sin(angle)))
+    shape("star", star, red)
+    shape("triangle", [(0.4, -0.8, 0), (2.4, -0.4, 0), (1.5, -0.3, 1.7)], red)
+
+    camera = bpy.data.objects.new("camera", bpy.data.cameras.new("camera"))
+    camera.location = (0, -10, 3.6)
+    camera.data.lens = 45
+    scene.collection.objects.link(camera)
+    aim(camera, (0, 1, 1.7))
+    scene.camera = camera
+
+    light("Spot", "SPOT", (-3.5, -3.5, 5.5), (1.0, 0.86, 0.6), 1800, target=(-0.8, 1.2, 0.8),
+          spot_size=math.radians(48), spot_blend=0.35)
+    light("Point", "POINT", (3.2, 0.2, 3.0), (0.55, 0.75, 1.0), 320)
+
+    world = bpy.data.worlds.new("world")
+    scene.world = world
+    world.use_nodes = True
+    background = world.node_tree.nodes["Background"]
+    background.inputs["Color"].default_value = (0.04, 0.035, 0.06, 1)
+    background.inputs["Strength"].default_value = 1.0
+
+    scene.render.resolution_x, scene.render.resolution_y = 1200, 800
+    scene.view_settings.view_transform = view_transform
+    scene.render.dither_intensity = 0.0
+    # Direct light only, which is what the exporter reproduces.
+    scene.render.engine = "CYCLES"
+    scene.cycles.samples = 64
+    scene.cycles.use_denoising = False
+    scene.cycles.max_bounces = 0
+    scene.cycles.diffuse_bounces = 0
+    return scene

@@ -1,0 +1,628 @@
+"""Turn the active camera view into layered SVG."""
+
+import base64
+import math
+import os
+import re
+import tempfile
+from dataclasses import dataclass, field
+from xml.sax.saxutils import escape
+
+import bpy
+import numpy as np
+from mathutils import Vector
+from mathutils.bvhtree import BVHTree
+
+from . import geometry, gradient
+from .scene import collect_faces, collect_lights, to_display, world_radiance
+
+MIN_REGION_AREA = 0.3  # square pixels
+MAX_SAMPLES = 900
+
+
+LUMINANCE = np.array((0.2126, 0.7152, 0.0722))
+
+
+class ExportError(Exception):
+    pass
+
+
+@dataclass
+class Surface:
+    """All faces of one object instance that share a material and a plane."""
+    object_name: str
+    owner: int
+    material: object
+    normal: Vector  # flipped to face the camera
+    offset: float
+    faces: list = field(default_factory=list)
+    cells: list = field(default_factory=list)
+
+
+def build_camera(context, depsgraph):
+    scene = context.scene
+    camera = scene.camera
+    if camera is None:
+        raise ExportError("The scene has no active camera")
+    if camera.data.type == "PANO":
+        raise ExportError("Panoramic cameras are not supported")
+    render = scene.render
+    width = render.resolution_x * render.resolution_percentage // 100
+    height = render.resolution_y * render.resolution_percentage // 100
+    evaluated = camera.evaluated_get(depsgraph)
+    projection = evaluated.calc_matrix_camera(
+        depsgraph, x=width, y=height, scale_x=render.pixel_aspect_x, scale_y=render.pixel_aspect_y)
+    view = evaluated.matrix_world.normalized().inverted()
+    return geometry.Camera(projection @ view, width, height)
+
+
+def build_surfaces(camera, faces):
+    """Project the drawable faces and group them by plane."""
+    surfaces, polygons, entries = {}, [], []
+    for face in faces:
+        if not face.draws:
+            continue
+        polygon = camera.polygon(face.points)
+        if polygon is None or abs(geometry.signed_area(polygon)) < 0.05:
+            continue
+        centre = sum(face.points, Vector()) / len(face.points)
+        screen = polygon.mean(axis=0)
+        origin, _ = camera.rays([screen])
+        normal = face.normal.copy()
+        if normal.dot(Vector(origin[0]) - centre) < 0:
+            normal.negate()
+        offset = normal.dot(centre)
+        key = (face.owner, face.material.name, tuple(round(c, 3) for c in normal), round(offset, 3))
+        if key not in surfaces:
+            surfaces[key] = Surface(face.object_name, face.owner, face.material, normal, offset)
+        surfaces[key].faces.append(face)
+        polygons.append(polygon)
+        entries.append((face, surfaces[key]))
+    return list(surfaces.values()), polygons, entries
+
+
+def intersection_edges(camera, entries, polygons):
+    """Edges where faces pass through each other, so visibility splits there."""
+    if not entries:
+        return []
+    low = np.array([np.min(np.array(f.points), axis=0) for f, _ in entries])
+    high = np.array([np.max(np.array(f.points), axis=0) for f, _ in entries])
+    segments = []
+    for i, (face, surface) in enumerate(entries):
+        near = np.all((low[i + 1:] <= high[i] + 1e-5) & (high[i + 1:] >= low[i] - 1e-5), axis=1)
+        for j in np.nonzero(near)[0] + i + 1:
+            other, other_surface = entries[j]
+            if surface is other_surface:
+                continue
+            for a, b in geometry.crossing_segment(face.points, face.normal, other.points, other.normal) or []:
+                projected = camera.segment(a, b)
+                if projected is not None:
+                    segments.append(projected)
+    return segments
+
+
+def silhouette_edges(faces, light):
+    """Edges that can form the outline of a shadow cast by this light."""
+    edges = {}
+    for face in faces:
+        if not face.casts:
+            continue
+        toward = -light.direction if light.kind == "SUN" else light.position - face.points[0]
+        lit_side = face.normal.dot(toward) > 0
+        for i, key in enumerate(face.edge_keys):
+            entry = edges.setdefault((face.owner, key), [face.points[i], face.points[(i + 1) % len(face.points)], []])
+            entry[2].append(lit_side)
+    return [(a, b) for a, b, sides in edges.values() if len(sides) != 2 or sides[0] != sides[1]]
+
+
+def shadow_segments(camera, surfaces, edges, light):
+    """Project caster outlines from the light onto every visible plane."""
+    segments, done = [], set()
+    if not edges:
+        return segments
+    starts = np.array([e[0] for e in edges])
+    ends = np.array([e[1] for e in edges])
+    for surface in surfaces:
+        key = (tuple(round(c, 3) for c in surface.normal), round(surface.offset, 3))
+        if key in done or not surface.cells:
+            continue
+        done.add(key)
+        normal = np.array(surface.normal)
+        h0 = starts @ normal - surface.offset
+        h1 = ends @ normal - surface.offset
+        if light.kind == "SUN":
+            toward = -np.array(light.direction)
+            rise = float(toward @ normal)
+            if rise <= 1e-6:
+                continue
+            top = np.inf
+        else:
+            top = float(np.array(light.position) @ normal - surface.offset)
+            if top <= 1e-4:
+                continue
+        floor, ceiling = 1e-4, top - 1e-3
+        usable = (np.maximum(h0, h1) > floor) & (np.minimum(h0, h1) < ceiling)
+        for i in np.nonzero(usable)[0]:
+            a, b, ha, hb = starts[i], ends[i], h0[i], h1[i]
+            t0, t1 = 0.0, 1.0
+            if abs(hb - ha) > 1e-12:
+                ta, tb = (floor - ha) / (hb - ha), (ceiling - ha) / (hb - ha)
+                t0, t1 = max(t0, min(ta, tb)), min(t1, max(ta, tb))
+            if t0 >= t1:
+                continue
+            projected = []
+            for t in (t0, t1):
+                p = a + (b - a) * t
+                h = ha + (hb - ha) * t
+                if light.kind == "SUN":
+                    projected.append(p - toward * (h / rise))
+                else:
+                    position = np.array(light.position)
+                    projected.append(position + (p - position) * (top / (top - h)))
+            segment = camera.segment(*projected)
+            if segment is not None:
+                segments.append(segment)
+    return segments
+
+
+def cone_points(light, normal, offset, steps=180):
+    """Where the edge of a spotlight's cone meets a plane, in order. Misses are None."""
+    axes = light.matrix.to_3x3().normalized()
+    x, y = axes @ Vector((1, 0, 0)), axes @ Vector((0, 1, 0))
+    sin, cos = math.sin(light.half_angle), math.cos(light.half_angle)
+    height = normal.dot(light.position) - offset
+    points = []
+    for a in np.linspace(0, 2 * math.pi, steps + 1):
+        ray = light.direction * cos + (x * math.cos(a) + y * math.sin(a)) * sin
+        fall = -normal.dot(ray)
+        points.append(light.position + ray * (height / fall) if height > 1e-4 and fall > 1e-3 else None)
+    return points
+
+
+def cone_segments(camera, surfaces, light):
+    """The outline of a spotlight's cone on every visible plane."""
+    segments, done = [], set()
+    if light.kind != "SPOT" or light.half_angle >= math.pi / 2 - 1e-3:
+        return segments
+    for surface in surfaces:
+        key = (tuple(round(c, 3) for c in surface.normal), round(surface.offset, 3))
+        if key in done:
+            continue
+        done.add(key)
+        points = cone_points(light, surface.normal, surface.offset)
+        for a, b in zip(points, points[1:]):
+            if a is not None and b is not None:
+                segment = camera.segment(a, b)
+                if segment is not None:
+                    segments.append(segment)
+    return segments
+
+
+def soft_spot(light):
+    return light.kind == "SPOT" and light.spot_smooth < 1e3
+
+
+def cone_ellipse(camera, light, surface):
+    """The screen ellipse where a soft spotlight fades out on a surface, if it is one."""
+    if not soft_spot(light) or light.half_angle >= math.pi / 2 - 1e-3:
+        return None
+    points = cone_points(light, surface.normal, surface.offset, 90)
+    height = surface.normal.dot(light.position) - surface.offset
+    fall = -surface.normal.dot(light.direction)
+    if any(p is None for p in points) or fall <= 1e-3:
+        return None
+    clip = camera.clip_space(points + [light.position + light.direction * (height / fall)])
+    if np.any(clip[:, 3] <= 1e-4):
+        return None
+    screen = camera.screen(clip)
+    ellipse = fit_ellipse(screen[:-1])
+    return None if ellipse is None else ellipse + (screen[-1],)
+
+
+def fit_ellipse(points):
+    """(cx, cy, a, b, angle) of the ellipse through the points, or None."""
+    mean, scale = points.mean(axis=0), points.std() or 1.0
+    x, y = ((points - mean) / scale).T
+    design = np.column_stack((x * x, x * y, y * y, x, y, np.ones_like(x)))
+    a, b, c, d, e, f = np.linalg.svd(design, full_matrices=False)[2][-1]
+    matrix = np.array(((a, b / 2), (b / 2, c)))
+    if np.linalg.det(matrix) <= 1e-12:
+        return None
+    centre = np.linalg.solve(matrix, (-d / 2, -e / 2))
+    level = centre @ matrix @ centre - f
+    eigen, vectors = np.linalg.eigh(matrix / level)
+    if eigen.min() <= 0:
+        return None
+    radii = scale / np.sqrt(eigen)
+    cx, cy = centre * scale + mean
+    return cx, cy, radii[0], radii[1], math.atan2(vectors[1, 0], vectors[0, 0])
+
+
+def falloff(light, normal, points):
+    """Brightness from distance and tilt at each point, ignoring colour, cone and shadows."""
+    n = np.array(normal)
+    if light.kind == "SUN":
+        cos = max(float(-np.array(light.direction) @ n), 0.0)
+        return np.full(len(points), light.power * cos / math.pi)
+    to_light = np.array(light.position) - points
+    distance = np.maximum(np.linalg.norm(to_light, axis=1), 1e-4)
+    cos = np.clip((to_light / distance[:, None]) @ n, 0, None)
+    return light.power / (4 * math.pi) * cos / distance ** 2 / math.pi
+
+
+def cone(light, points):
+    """How much of a spotlight's cone each point gets, 0..1."""
+    if light.kind != "SPOT":
+        return np.ones(len(points))
+    to_light = np.array(light.position) - points
+    unit = to_light / np.maximum(np.linalg.norm(to_light, axis=1), 1e-4)[:, None]
+    angle_cos = -(unit @ np.array(light.direction))
+    s = np.clip((angle_cos - light.cos_half) * light.spot_smooth, 0, 1)
+    return s * s * (3 - 2 * s)
+
+
+def brightness(light, normal, points):
+    return falloff(light, normal, points) * cone(light, points)
+
+
+def sky_openness(surface, verts, camera, tree, rays=96):
+    """Share of the world's light that reaches a surface, averaged over what is visible."""
+    points = sample_region(verts, surface.cells)[0]
+    points = points[:: max(1, len(points) // 32)]
+    world, _ = camera.on_plane(points, surface.normal, surface.offset)
+    # A fixed, cosine-weighted spread of directions over the hemisphere.
+    index = np.arange(rays) + 0.5
+    radius, angle = np.sqrt(index / rays), index * math.pi * (3 - math.sqrt(5))
+    height = np.sqrt(1 - index / rays)
+    spin = surface.normal.to_track_quat("Z", "Y")
+    directions = [spin @ Vector((r * math.cos(a), r * math.sin(a), z)) for r, a, z in zip(radius, angle, height)]
+    open_rays = 0
+    for point in world:
+        start = Vector(point) + surface.normal * 1e-3
+        open_rays += sum(tree.ray_cast(start, d)[0] is None for d in directions)
+    return open_rays / (len(world) * rays)
+
+
+def lit_cells(camera, surface, light, tree, centres, points, ignore_cone=False):
+    """Which of a surface's visible cells this light reaches."""
+    lit = (falloff if ignore_cone else brightness)(light, surface.normal, points) > 0
+    result = []
+    for cell, point, reached in zip(surface.cells, points, lit):
+        if not reached:
+            continue
+        if light.shadows and tree is not None:
+            start = Vector(point) + surface.normal * 1e-4
+            if light.kind == "SUN":
+                hit = tree.ray_cast(start, -light.direction)
+            else:
+                ray = light.position - start
+                hit = tree.ray_cast(start, ray.normalized(), ray.length - 1e-3)
+            if hit[0] is not None:
+                continue
+        result.append(cell)
+    return result
+
+
+def sample_region(verts, triangles):
+    """Points spread over the triangles, the area and triangle each one stands for."""
+    corners = verts[np.array(triangles)]
+    ab, ac = corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]
+    areas = 0.5 * np.abs(ab[:, 0] * ac[:, 1] - ab[:, 1] * ac[:, 0])
+    total = areas.sum()
+    per_sample = max(total / MAX_SAMPLES, 12.0)
+    points, weights, owners = [], [], []
+    for number, (tri, area) in enumerate(zip(corners, areas)):
+        if area <= 1e-6:
+            continue
+        side = max(1, min(30, int(math.ceil(math.sqrt(area / per_sample)))))
+        cells = []
+        for i in range(side):
+            for j in range(side - i):
+                cells.append(((i + 1 / 3) / side, (j + 1 / 3) / side))
+                if j < side - i - 1:
+                    cells.append(((i + 2 / 3) / side, (j + 2 / 3) / side))
+        bary = np.array(cells)
+        points.append(tri[0] + bary[:, :1] * (tri[1] - tri[0]) + bary[:, 1:] * (tri[2] - tri[0]))
+        weights.append(np.full(len(cells), area / len(cells)))
+        owners.append(np.full(len(cells), number))
+    points, weights, owners = np.vstack(points), np.concatenate(weights), np.concatenate(owners)
+    if len(points) > MAX_SAMPLES * 3:
+        keep = np.random.default_rng(1).choice(len(points), MAX_SAMPLES * 3, replace=False, p=weights / weights.sum())
+        points, weights, owners = points[keep], np.full(len(keep), total / len(keep)), owners[keep]
+    return points, weights, owners
+
+
+def fit_guesses(samples, values, weights):
+    """Starting ellipses for the fit: around the bright part, and around everything."""
+    peak = samples[int(np.argmax(values))]
+    guesses = []
+    for threshold in (0.5, 0.0):
+        mask = values >= values.max() * threshold
+        pts, w = samples[mask], weights[mask] * np.maximum(values[mask], 1e-3)
+        centre = (pts * w[:, None]).sum(axis=0) / w.sum()
+        d = pts - centre
+        covariance = (d * w[:, None]).T @ d / w.sum()
+        eigen, vectors = np.linalg.eigh(covariance)
+        axis = vectors[:, 1]
+        a, b = 2.0 * math.sqrt(max(eigen[1], 1.0)), 2.0 * math.sqrt(max(eigen[0], 1.0))
+        guesses.append((centre[0], centre[1], a, b, math.atan2(axis[1], axis[0]), peak))
+    return guesses
+
+
+def hex_color(rgb):
+    return "#%02x%02x%02x" % tuple(int(round(float(c) * 255)) for c in np.clip(rgb, 0, 1))
+
+
+def svg_id(*parts):
+    return "-".join(re.sub(r"[^A-Za-z0-9]+", "_", str(p)).strip("_") or "x" for p in parts)
+
+
+def path_data(loops):
+    out = []
+    for loop in loops:
+        out.append("M" + " L".join("%.2f %.2f" % (x, y) for x, y in loop) + " Z")
+    return "".join(out)
+
+
+def region_loops(verts, triangles):
+    corners = verts[np.array(triangles)]
+    ab, ac = corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]
+    if 0.5 * np.abs(ab[:, 0] * ac[:, 1] - ab[:, 1] * ac[:, 0]).sum() < MIN_REGION_AREA:
+        return []
+    return geometry.outline(verts, triangles)
+
+
+def reference_image(scene):
+    """Render the frame and return it as a base64 PNG."""
+    folder = tempfile.mkdtemp()
+    path = os.path.join(folder, "reference.png")
+    settings = scene.render.image_settings
+    saved = (scene.render.filepath, settings.file_format)
+    try:
+        settings.file_format = "PNG"
+        scene.render.filepath = path
+        bpy.ops.render.render(write_still=True)
+        with open(path, "rb") as handle:
+            return base64.b64encode(handle.read()).decode("ascii")
+    finally:
+        scene.render.filepath, settings.file_format = saved
+        if os.path.exists(path):
+            os.remove(path)
+        os.rmdir(folder)
+
+
+@dataclass
+class Layer:
+    """One light on one surface."""
+    light: object
+    surface: object
+    cells: list
+    samples: np.ndarray
+    weights: np.ndarray
+    mask: np.ndarray  # spotlight cone per sample, or None
+    rim: tuple  # ellipse where the cone fades out, or None
+
+
+def plan_layers(camera, surfaces, lights, tree, verts, base_linear):
+    """Work out where each light falls and which linear colours to convert.
+
+    For every layer the batch holds three arrays of colours per sample: what is
+    already underneath, with this light added, and with its cone applied.
+    """
+    layers, batch = [], []
+    for surface in surfaces:
+        albedo = surface.material.albedo
+        if not albedo.any():
+            continue
+        centres = verts[np.array(surface.cells)].mean(axis=1)
+        points, _ = camera.on_plane(centres, surface.normal, surface.offset)
+        earlier = []  # (light, set of lit cell numbers)
+        number_of = {cell: i for i, cell in enumerate(surface.cells)}
+        for light in lights:
+            cells = lit_cells(camera, surface, light, tree, centres, points)
+            if not cells or not region_loops(verts, cells):
+                continue
+            rim = cone_ellipse(camera, light, surface)
+            if rim is not None:
+                # The cone gradient fades the light out, so the shape only needs the shadows.
+                reached = set(lit_cells(camera, surface, light, tree, centres, points, ignore_cone=True))
+                inside = cone(light, points) > 0
+                cells = [c for i, c in enumerate(surface.cells) if c in reached or not inside[i]]
+            samples, weights, owners = sample_region(verts, cells)
+            world, _ = camera.on_plane(samples, surface.normal, surface.offset)
+            cell_numbers = np.array([number_of[c] for c in cells])[owners]
+
+            below = np.zeros((len(samples), 3))
+            for other, lit in earlier:
+                seen = np.isin(cell_numbers, lit)
+                below += np.outer(brightness(other, surface.normal, world) * seen, other.color)
+            plain = falloff(light, surface.normal, world)
+            shape = cone(light, world)
+            mask = shape if soft_spot(light) else None
+            if mask is None:
+                plain = plain * shape
+            under = base_linear(surface) + albedo * below
+            full = under + np.outer(plain, albedo * light.color)
+            coned = under + np.outer(plain * (1 if mask is None else mask), albedo * light.color)
+            batch.extend((under, full, coned))
+            layers.append(Layer(light, surface, cells, samples, weights, mask, rim))
+            earlier.append((light, [number_of[c] for c in cells]))
+    return layers, batch
+
+
+def screen_layer(under, over):
+    """The colour that, screen blended onto `under`, gives `over`."""
+    return np.clip((over - under) / np.maximum(1 - under, 1 / 255), 0, 1)
+
+
+def draw_layer(number, layer, under, full, coned, camera, verts, defs):
+    samples, weights = layer.samples, layer.weights
+    colors = screen_layer(under, full)
+    level = colors @ LUMINANCE
+    if level.max() < 1 / 512:
+        return None
+    # Falloff that the cone hides matters much less to the fit.
+    fit_weights = weights if layer.mask is None else weights * (0.03 + layer.mask)
+    target = level / level.max()
+    fitted = gradient.fit(samples, target, fit_weights, fit_guesses(samples, target, fit_weights))
+    name = svg_id("BL", "Grad", number)
+    defs.append(radial_gradient(name, fitted, gradient.stops_for(fitted, samples, colors, fit_weights)))
+    shape = path_data(region_loops(verts, layer.cells))
+    label = svg_id(layer.light.name, layer.surface.object_name, number)
+    if layer.mask is None or layer.mask.min() > 0.999:
+        return '<path id="BL-Lit-%s" fill="url(#%s)" fill-rule="evenodd" d="%s"/>' % (label, name, shape)
+
+    # A second gradient multiplied on top draws the cone's soft edge. Both are
+    # clipped by one shape, which avoids fringes along shared edges.
+    ratio = np.clip((screen_layer(under, coned) @ LUMINANCE) / np.maximum(level, 1e-6), 0, 1)
+    mask_weights = weights * (0.02 + target)
+    fitted = gradient.fit(samples, ratio, mask_weights, fit_guesses(samples, ratio, mask_weights), layer.rim)
+    grays = gradient.stops_for(fitted, samples, ratio[:, None], mask_weights)
+    mask_name = svg_id("BL", "Cone", number)
+    defs.append(radial_gradient(mask_name, fitted, np.repeat(grays, 3, axis=1)))
+    clip_name = svg_id("BL", "Clip", number)
+    defs.append('<clipPath id="%s"><path clip-rule="evenodd" d="%s"/></clipPath>' % (clip_name, shape))
+    used = verts[np.unique(np.array(layer.cells))]
+    low, high = used.min(axis=0), used.max(axis=0)
+    box = 'x="%.2f" y="%.2f" width="%.2f" height="%.2f"' % (low[0], low[1], high[0] - low[0], high[1] - low[1])
+    return ('<g id="BL-Spot-%s" clip-path="url(#%s)">'
+            '<rect id="BL-Lit-%s" %s fill="url(#%s)"/>'
+            '<rect id="BL-Mask-%s" %s fill="url(#%s)" style="mix-blend-mode:multiply"/></g>' % (
+                label, clip_name, label, box, name, label, box, mask_name))
+
+
+def radial_gradient(name, fitted, colors):
+    cx, cy, a, b, angle, fx, fy = gradient.describe(fitted)
+    return ('<radialGradient id="%s" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1" fx="%.5f" fy="%.5f" '
+            'gradientTransform="translate(%.3f %.3f) rotate(%.4f) scale(%.3f %.3f)">%s</radialGradient>' % (
+                name, fx, fy, cx, cy, math.degrees(angle), a, b,
+                "".join('<stop offset="%.4f" stop-color="%s"/>' % (o, hex_color(c))
+                        for o, c in zip(gradient.OFFSETS, colors))))
+
+
+def export(context, path, include_reference=False):
+    """Write the SVG. Returns a list of warnings."""
+    scene = context.scene
+    depsgraph = context.evaluated_depsgraph_get()
+    warnings = set()
+    camera = build_camera(context, depsgraph)
+    faces = collect_faces(depsgraph, warnings)
+    lights = collect_lights(depsgraph, warnings)
+    ambient = world_radiance(scene, warnings)
+
+    surfaces, polygons, entries = build_surfaces(camera, faces)
+    if not surfaces:
+        raise ExportError("The camera does not see any objects")
+    if len(surfaces) > 600:
+        warnings.add("%d flat surfaces: curved or detailed models make heavy files" % len(surfaces))
+
+    base_segments = intersection_edges(camera, entries, polygons)
+    frame = np.array([(0, 0), (camera.width, 0), (camera.width, camera.height), (0, camera.height)], float)
+    all_polygons = polygons + [frame]
+
+    def visible_cells(segments):
+        """Cut up the frame and hand each cell to the nearest surface."""
+        verts, triangles, origins = geometry.arrangement(all_polygons, segments)
+        for surface in surfaces:
+            surface.cells = []
+        centres = verts[np.array(triangles)].mean(axis=1)
+        ray_origin, ray_direction = camera.rays(centres)
+        for index, (triangle, inside) in enumerate(zip(triangles, origins)):
+            best, depth = None, np.inf
+            for polygon_index in inside:
+                if polygon_index >= len(entries):
+                    continue
+                surface = entries[polygon_index][1]
+                normal = np.array(surface.normal)
+                denom = float(ray_direction[index] @ normal)
+                if abs(denom) < 1e-9:
+                    continue
+                t = (surface.offset - float(ray_origin[index] @ normal)) / denom
+                if t <= depth + 1e-5:  # ties: the later face wins
+                    best, depth = surface, min(t, depth)
+            if best is not None:
+                best.cells.append(triangle)
+        return verts
+
+    # First pass finds what is visible, so shadows are only projected where needed.
+    verts = visible_cells(base_segments)
+    segments = list(base_segments)
+    casters = [f for f in faces if f.casts]
+    for light in lights:
+        segments += cone_segments(camera, [s for s in surfaces if s.cells], light)
+        if light.shadows:
+            segments += shadow_segments(camera, surfaces, silhouette_edges(casters, light), light)
+    if len(segments) > len(base_segments):
+        verts = visible_cells(segments)
+    visible = [s for s in surfaces if s.cells]
+
+    tree = None
+    if casters:
+        coords, indices = [], []
+        for face in casters:
+            indices.append(list(range(len(coords), len(coords) + len(face.points))))
+            coords.extend(face.points)
+        tree = BVHTree.FromPolygons(coords, indices)
+
+    # World light is blocked in corners; use one average per surface.
+    openness = {id(s): 1.0 for s in visible}
+    if ambient.any() and tree is not None:
+        for surface in visible:
+            openness[id(surface)] = sky_openness(surface, verts, camera, tree)
+
+    def base_linear(surface):
+        return surface.material.albedo * ambient * openness[id(surface)] + surface.material.emission
+
+    # Broad lights go underneath, shaped ones on top.
+    lights.sort(key=lambda l: ({"SUN": 0, "POINT": 1, "SPOT": 2}[l.kind], l.name))
+    layers, batch = plan_layers(camera, visible, lights, tree, verts, base_linear)
+
+    # Everything goes through the view transform in one go.
+    fixed = [ambient] + [base_linear(surface) for surface in visible]
+    display = to_display(scene, np.vstack([np.array(fixed)] + batch).astype(np.float32))
+    background = display[0]
+    base_colors = {id(s): display[1 + i] for i, s in enumerate(visible)}
+    cursor = len(fixed)
+
+    defs, light_paths = [], {light.name: [] for light in lights}
+    for number, layer in enumerate(layers):
+        count = len(layer.samples)
+        under, full, coned = (display[cursor + k * count:cursor + (k + 1) * count] for k in range(3))
+        cursor += 3 * count
+        element = draw_layer(number, layer, under, full, coned, camera, verts, defs)
+        if element:
+            light_paths[layer.light.name].append(element)
+
+    w, h = camera.width, camera.height
+    out = ['<?xml version="1.0" encoding="UTF-8"?>',
+           '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" '
+           'version="1.1" width="%d" height="%d" viewBox="0 0 %d %d">' % (w, h, w, h),
+           "<defs>%s</defs>" % "\n".join(defs)]
+    fill = "none" if scene.render.film_transparent else hex_color(background)
+    out.append('<g id="BL-Shapes">')
+    out.append('<rect id="BL-Frame" x="0" y="0" width="%d" height="%d" fill="%s"/>' % (w, h, fill))
+    for number, surface in enumerate(visible):
+        loops = region_loops(verts, surface.cells)
+        if loops:
+            out.append('<path id="%s" fill="%s" fill-rule="evenodd" d="%s"/>' % (
+                svg_id("BL", "Shape", surface.object_name, number), hex_color(base_colors[id(surface)]),
+                path_data(loops)))
+    out.append("</g>")
+    for light in lights:
+        if light_paths[light.name]:
+            out.append('<g id="%s" style="mix-blend-mode:screen">' % escape(svg_id("BL", "Light", light.name)))
+            out.extend(light_paths[light.name])
+            out.append("</g>")
+    if include_reference:
+        out.append('<g id="BL-Reference" display="none"><image x="0" y="0" width="%d" height="%d" '
+                   'xlink:href="data:image/png;base64,%s"/></g>' % (w, h, reference_image(scene)))
+    out.append("</svg>")
+
+    folder = os.path.dirname(path)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
+    temporary = path + ".tmp"
+    with open(temporary, "w", encoding="utf-8") as handle:
+        handle.write("\n".join(out))
+    os.replace(temporary, path)
+    return sorted(warnings)

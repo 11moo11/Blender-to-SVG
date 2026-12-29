@@ -1,0 +1,183 @@
+"""Fit one SVG radial gradient (ellipse + focal point) to sampled brightness values."""
+
+import numpy as np
+
+# Stops are packed toward the rim, where spotlight edges change fastest.
+OFFSETS = 1.0 - (1.0 - np.linspace(0.0, 1.0, 25)) ** 1.4
+
+
+def offsets_at(params, samples):
+    """Gradient offset (0..1) that SVG gives each sample point."""
+    cx, cy, log_a, log_b, angle, u, v = params
+    cos, sin = np.cos(angle), np.sin(angle)
+    x, y = samples[:, 0] - cx, samples[:, 1] - cy
+    qx = (x * cos + y * sin) / np.exp(log_a)
+    qy = (-x * sin + y * cos) / np.exp(log_b)
+    fx, fy = focal(u, v)
+    dx, dy = qx - fx, qy - fy
+    rest = 1.0 - fx * fx - fy * fy
+    dot = dx * fx + dy * fy
+    t = (dot + np.sqrt(dot * dot + (dx * dx + dy * dy) * rest)) / rest
+    return np.clip(t, 0.0, 1.0)
+
+
+def focal(u, v):
+    """Keep the focal point inside the unit circle."""
+    length = np.hypot(u, v)
+    if length < 1e-12:
+        return 0.0, 0.0
+    scale = 0.95 * np.tanh(length) / length
+    return u * scale, v * scale
+
+
+def _smoothing():
+    """Penalty on the change of slope between neighbouring stops."""
+    count = len(OFFSETS)
+    second = np.zeros((count - 2, count))
+    for i in range(count - 2):
+        before, after = OFFSETS[i + 1] - OFFSETS[i], OFFSETS[i + 2] - OFFSETS[i + 1]
+        second[i, i:i + 3] = np.array((1 / before, -1 / before - 1 / after, 1 / after)) * (before + after) * 0.5
+    return second.T @ second * 0.004 ** 2 + np.eye(count) * 1e-10
+
+
+SMOOTHING = _smoothing()
+
+
+def solve_stops(t, values, weights, dark_rim=False):
+    """Weighted least squares for the stop values, lightly smoothed."""
+    count = len(OFFSETS)
+    low = np.clip(np.searchsorted(OFFSETS, t, side="right") - 1, 0, count - 2)
+    high = (t - OFFSETS[low]) / (OFFSETS[low + 1] - OFFSETS[low])
+    rest = 1 - high
+    # Normal equations for piecewise-linear interpolation are tridiagonal.
+    diagonal = (np.bincount(low, weights * rest * rest, count)
+                + np.bincount(low + 1, weights * high * high, count))
+    beside = np.bincount(low, weights * rest * high, count - 1)
+    matrix = SMOOTHING.copy()
+    index = np.arange(count)
+    matrix[index, index] += diagonal
+    matrix[index[:-1], index[1:]] += beside
+    matrix[index[1:], index[:-1]] += beside
+    target = (np.bincount(low, weights * rest * values, count)
+              + np.bincount(low + 1, weights * high * values, count))
+    free = count - 1 if dark_rim else count  # a dark rim pins the last stop to zero
+    stops = np.zeros(count)
+    stops[:free] = np.clip(np.linalg.solve(matrix[:free, :free], target[:free]), 0.0, 1.0)
+    fitted = stops[low] * rest + stops[low + 1] * high
+    return stops, float(np.sum(weights * (fitted - values) ** 2))
+
+
+def _nelder_mead(function, start, steps, iterations):
+    simplex = [np.array(start, dtype=float)]
+    for i, step in enumerate(steps):
+        point = simplex[0].copy()
+        point[i] += step
+        simplex.append(point)
+    scores = [function(p) for p in simplex]
+    for _ in range(iterations):
+        order = np.argsort(scores)
+        simplex = [simplex[i] for i in order]
+        scores = [scores[i] for i in order]
+        if scores[-1] - scores[0] < max(1e-8, scores[0] * 1e-3):
+            break
+        centre = np.mean(simplex[:-1], axis=0)
+        reflected = centre * 2 - simplex[-1]
+        score = function(reflected)
+        if score < scores[0]:
+            expanded = centre + (centre - simplex[-1]) * 2
+            expanded_score = function(expanded)
+            if expanded_score < score:
+                simplex[-1], scores[-1] = expanded, expanded_score
+            else:
+                simplex[-1], scores[-1] = reflected, score
+        elif score < scores[-2]:
+            simplex[-1], scores[-1] = reflected, score
+        else:
+            contracted = (centre + simplex[-1]) * 0.5
+            contracted_score = function(contracted)
+            if contracted_score < scores[-1]:
+                simplex[-1], scores[-1] = contracted, contracted_score
+            else:
+                for i in range(1, len(simplex)):
+                    simplex[i] = (simplex[0] + simplex[i]) * 0.5
+                    scores[i] = function(simplex[i])
+    best = int(np.argmin(scores))
+    return simplex[best], scores[best]
+
+
+def _start(cx, cy, a, b, angle, focus):
+    """Optimiser parameters for an ellipse with its focal point at `focus`."""
+    u, v = 0.0, 0.0
+    if focus is not None:
+        dx, dy = focus[0] - cx, focus[1] - cy
+        u = (dx * np.cos(angle) + dy * np.sin(angle)) / a
+        v = (-dx * np.sin(angle) + dy * np.cos(angle)) / b
+        length = np.hypot(u, v)
+        if length > 1e-12:
+            wanted = np.arctanh(min(length / 0.95, 0.99))
+            u, v = u / length * wanted, v / length * wanted
+    return np.array([cx, cy, np.log(a), np.log(b), angle, u, v])
+
+
+def fit(samples, values, weights, guesses, rim=None):
+    """samples (N,2) pixels, values 0..1, guesses: [(cx, cy, a, b, angle, focus_xy)].
+
+    `rim` is the ellipse where the light ends (a soft spotlight), if known.
+
+    Returns (params, dark) for `stops_for` and `describe`.
+    """
+    weights = weights / weights.sum()
+
+    def score(params):
+        if abs(params[2]) > 14 or abs(params[3]) > 14:
+            return 1e9
+        return solve_stops(offsets_at(params, samples), values, weights, dark)[1]
+
+    dark = False
+
+    starts = []
+    for cx, cy, a, b, angle, focus in guesses:
+        for scale in (0.6, 1.0, 2.0):
+            starts.append(_start(cx, cy, a * scale, b * scale, angle, focus))
+    starts.sort(key=score)
+    starts = starts[:2]
+
+    def refine(start):
+        size = np.exp(min(start[2], start[3]))
+        steps = [size * 0.2, size * 0.2, 0.3, 0.3, 0.3, 0.3, 0.3]
+        params, _ = _nelder_mead(score, start, steps, 250)
+        return _nelder_mead(score, params, [s * 0.3 for s in steps], 150)
+
+    best, best_score = None, np.inf
+    for start in starts:
+        params, value = refine(start)
+        if value < best_score:
+            best, best_score = params, value
+    best_dark = False
+
+    if rim is not None:
+        dark = True
+        exact = _start(*rim)
+        # Keep the true outline unless adjusting it is clearly better.
+        value = score(exact)
+        params, adjusted = refine(exact)
+        if adjusted < value * 0.6:
+            exact, value = params, adjusted
+        if value < best_score * 2.0:
+            best, best_score, best_dark = exact, value, True
+
+    return best, best_dark
+
+
+def stops_for(fitted, samples, channels, weights):
+    """Stop colours (stops, channels) that best match (N, channels) on a fitted shape."""
+    params, dark = fitted
+    t = offsets_at(params, samples)
+    weights = weights / weights.sum()
+    return np.column_stack([solve_stops(t, channel, weights, dark)[0] for channel in channels.T])
+
+
+def describe(fitted):
+    """(cx, cy, a, b, angle, fx, fy) for the SVG."""
+    cx, cy, log_a, log_b, angle, u, v = fitted[0]
+    return (cx, cy, np.exp(log_a), np.exp(log_b), angle) + focal(u, v)
