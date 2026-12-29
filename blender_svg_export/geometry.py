@@ -235,3 +235,17 @@ def crossing_segment(points_a, normal_a, points_b, normal_b):
             if high[0] - low[0] > 1e-5:
                 result.append((low[1], high[1]))
     return result
+
+
+def inside(points, loops):
+    """Which (N, 2) points lie inside outline loops, by the even-odd rule."""
+    result = np.zeros(len(points), dtype=bool)
+    x, y = points[:, 0:1], points[:, 1:2]
+    for loop in loops:
+        a = np.asarray(loop, float)
+        b = np.roll(a, -1, axis=0)
+        crosses = (a[:, 1] > y) != (b[:, 1] > y)
+        height = np.where(b[:, 1] == a[:, 1], 1.0, b[:, 1] - a[:, 1])
+        where = a[:, 0] + (y - a[:, 1]) / height * (b[:, 0] - a[:, 0])
+        result ^= (np.sum(crosses & (x < where), axis=1) % 2).astype(bool)
+    return result

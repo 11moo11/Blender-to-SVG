@@ -1,4 +1,4 @@
-"""Bounced light: whatever a Cycles render has that the direct-light layers lack.
+"""Bounced light: whatever a render of the scene has that the direct-light layers lack.
 
 A small render is compared, surface by surface, with the direct light worked out
 by the exporter. The difference becomes gradients on their own Screen layers.
@@ -16,24 +16,28 @@ from . import gradient
 
 RENDER_WIDTH = 720
 RENDER_SAMPLES = 96
-DEFAULT_BOUNCES = 4
 MAX_PIXELS = 1400  # per surface, for fitting
 FLAT = 5 / 255  # change in colour too small to need a gradient
 FAINT = 3 / 255  # another gradient must add at least this much
 BIG = 0.03  # share of the frame from which a surface gets extra gradients
-LAYERS = 4  # most gradients stacked on one surface
-SMOOTH = 25  # bounced light has no sharp bands, so its stops are smoothed harder
-SEAM = 0.25  # pixels each shape grows, to close hairlines without doubling up
+LAYERS = 3  # most gradients stacked on one surface
+SMOOTH = 100  # bounced light has no sharp bands, so its stops are smoothed harder
+PULL = 0.004  # how firmly the first gradient keeps the surface's hue
 
 
 def render(scene, width):
-    """Render with bounced light. Returns (height, width, 3) as displayed, top row first."""
-    if not hasattr(scene, "cycles"):
-        raise RuntimeError("Bounced light needs the Cycles add-on to be enabled")
-    settings, cycles = scene.render, scene.cycles
+    """Render as the scene is set up. Returns (height, width, 3) as displayed, top row first.
+
+    The scene's own engine and light path settings are used, so the result has
+    as much bounce as the user sees in Blender's rendered view.
+    """
+    settings = scene.render
     image_settings = settings.image_settings
-    changes = [
-        (settings, "engine", "CYCLES"),
+    changes = []
+    if settings.engine not in ("CYCLES", "BLENDER_EEVEE", "BLENDER_EEVEE_NEXT"):
+        changes.append((settings, "engine", "CYCLES"))  # Workbench has no lighting to copy
+    engine = changes[0][2] if changes else settings.engine
+    changes += [
         (settings, "resolution_percentage",
          max(1, min(100, math.ceil(100 * width / settings.resolution_x)))),
         (settings, "use_compositing", False),
@@ -42,11 +46,9 @@ def render(scene, width):
         (settings, "use_motion_blur", False),
         (settings, "film_transparent", False),
         (settings, "dither_intensity", 0.0),
-        (cycles, "samples", RENDER_SAMPLES),
-        (cycles, "use_denoising", True),
-        (cycles, "max_bounces", max(cycles.max_bounces, DEFAULT_BOUNCES)),
-        (cycles, "diffuse_bounces", cycles.diffuse_bounces or DEFAULT_BOUNCES),
     ]
+    if engine == "CYCLES":
+        changes += [(scene.cycles, "samples", RENDER_SAMPLES), (scene.cycles, "use_denoising", True)]
     if hasattr(image_settings, "media_type"):
         changes.append((image_settings, "media_type", "IMAGE"))
     changes += [

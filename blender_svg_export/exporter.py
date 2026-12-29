@@ -196,11 +196,12 @@ def shadow_segments(camera, planes, edges, light):
     return segments
 
 
-def cone_points(light, normal, offset, steps=180):
+def cone_points(light, normal, offset, steps=180, angle=None):
     """Where the edge of a spotlight's cone meets a plane, in order. Misses are None."""
     axes = light.matrix.to_3x3().normalized()
     x, y = axes @ Vector((1, 0, 0)), axes @ Vector((0, 1, 0))
-    sin, cos = math.sin(light.half_angle), math.cos(light.half_angle)
+    angle = light.half_angle if angle is None else angle
+    sin, cos = math.sin(angle), math.cos(angle)
     height = normal.dot(light.position) - offset
     points = []
     for a in np.linspace(0, 2 * math.pi, steps + 1):
@@ -228,21 +229,61 @@ def soft_spot(light):
     return light.kind == "SPOT" and light.spot_smooth < 1e3
 
 
+def outline_ellipse(camera, light, surface, angle):
+    """The screen ellipse a cone angle draws on a surface, or one matching the part in view.
+
+    A spotlight tilted near the horizon only partly closes on a floor; the arc
+    near the frame is still matched well by a large ellipse.
+    """
+    points = cone_points(light, surface.normal, surface.offset, 180, angle)
+    hit = [p for p in points if p is not None]
+    if len(hit) < 12:
+        return None
+    clip = camera.clip_space(hit)
+    screen = camera.screen(clip[clip[:, 3] > 1e-4])
+    if len(hit) < len(points) or len(screen) < len(hit):
+        size = np.array((camera.width, camera.height), float)
+        screen = screen[np.all((screen > -0.5 * size) & (screen < 1.5 * size), axis=1)]
+    if len(screen) < 12:
+        return None
+    ellipse = fit_ellipse(screen)
+    if ellipse is None:
+        return None
+    cx, cy, a, b, tilt = ellipse
+    x, y = screen[:, 0] - cx, screen[:, 1] - cy
+    u = (x * math.cos(tilt) + y * math.sin(tilt)) / a
+    v = (-x * math.sin(tilt) + y * math.cos(tilt)) / b
+    # A poor match would put the edge in the wrong place.
+    return ellipse if np.abs(np.hypot(u, v) - 1).max() < 0.03 else None
+
+
 def cone_ellipse(camera, light, surface):
-    """The screen ellipse where a soft spotlight fades out on a surface, if it is one."""
+    """(cx, cy, a, b, angle, focus) where a soft spotlight fades out on a surface, if known.
+
+    The focus is chosen so the gradient's rings follow both the outer and the
+    inner edge of the soft rim.
+    """
     if not soft_spot(light) or light.half_angle >= math.pi / 2 - 1e-3:
         return None
-    points = cone_points(light, surface.normal, surface.offset, 90)
-    height = surface.normal.dot(light.position) - surface.offset
-    fall = -surface.normal.dot(light.direction)
-    if any(p is None for p in points) or fall <= 1e-3:
+    outer = outline_ellipse(camera, light, surface, light.half_angle)
+    if outer is None:
         return None
-    clip = camera.clip_space(points + [light.position + light.direction * (height / fall)])
-    if np.any(clip[:, 3] <= 1e-4):
-        return None
-    screen = camera.screen(clip)
-    ellipse = fit_ellipse(screen[:-1])
-    return None if ellipse is None else ellipse + (screen[-1],)
+    inner = outline_ellipse(camera, light, surface,
+                            math.acos(min(1.0, light.cos_half + 1.0 / light.spot_smooth)))
+    cx, cy, a, b, tilt = outer
+    focus = None
+    if inner is not None:
+        dx, dy = inner[0] - cx, inner[1] - cy
+        cos, sin = math.cos(tilt), math.sin(tilt)
+        middle = np.array(((dx * cos + dy * sin) / a, (-dx * sin + dy * cos) / b))
+        ratio = math.sqrt(inner[2] * inner[3] / (a * b))
+        if ratio < 0.999:
+            u, v = middle / (1 - ratio)
+            length = math.hypot(u, v)
+            if length > 0.9:
+                u, v = u / length * 0.9, v / length * 0.9
+            focus = (cx + u * a * cos - v * b * sin, cy + u * a * sin + v * b * cos)
+    return outer + (focus,)
 
 
 def fit_ellipse(points):
@@ -369,6 +410,22 @@ def sample_region(verts, triangles):
     return points, weights, owners
 
 
+def rim_samples(camera, light, surface, loops):
+    """Extra sample points across a spotlight's soft edge, where it falls in `loops`.
+
+    A bright lamp stays white until very near the edge, so evenly spread
+    samples barely notice where it fades.
+    """
+    inner = math.acos(min(1.0, light.cos_half + 1.0 / light.spot_smooth))
+    points = [p for angle in np.linspace(inner, light.half_angle, 12)
+              for p in cone_points(light, surface.normal, surface.offset, 90, angle) if p is not None]
+    if not points:
+        return np.zeros((0, 2))
+    clip = camera.clip_space(points)
+    screen = camera.screen(clip[clip[:, 3] > 1e-4])
+    return screen[geometry.inside(screen, loops)]
+
+
 def fit_guesses(samples, values, weights):
     """Starting ellipses for the fit: around the bright part, and around everything."""
     peak = samples[int(np.argmax(values))]
@@ -472,8 +529,17 @@ def plan_layers(camera, surfaces, lights, tree, verts, base_linear):
                 inside = cone(light, points) > 0
                 cells = [c for i, c in enumerate(surface.cells) if c in reached or not inside[i]]
             samples, weights, owners = sample_region(verts, cells)
-            world, _ = camera.on_plane(samples, surface.normal, surface.offset)
             cell_numbers = np.array([number_of[c] for c in cells])[owners]
+            if soft_spot(light) and region_area(verts, cells) >= SMALL_AREA:
+                extra = rim_samples(camera, light, surface, region_loops(verts, cells))
+                if len(extra):
+                    # Each takes the shadows of the nearest ordinary sample.
+                    nearest = np.array([int(np.argmin(((samples - p) ** 2).sum(axis=1))) for p in extra])
+                    share = 0.25 * weights.sum() / len(extra)
+                    samples = np.vstack((samples, extra))
+                    weights = np.concatenate((weights, np.full(len(extra), share)))
+                    cell_numbers = np.concatenate((cell_numbers, cell_numbers[nearest]))
+            world, _ = camera.on_plane(samples, surface.normal, surface.offset)
 
             below = np.zeros((len(samples), 3))
             for other, lit in earlier:
@@ -534,13 +600,17 @@ def draw_layer(number, layer, under, full, coned, camera, verts, defs):
 
     # A second gradient multiplied on top draws the cone's soft edge. Both are
     # clipped by one shape, which avoids fringes along shared edges.
-    ratio = np.clip((screen_layer(under, coned) @ LUMINANCE) / np.maximum(level, 1e-6), 0, 1)
+    # It is coloured: a bright lamp fades through its own hue, not through grey.
+    lit = screen_layer(under, coned)
+    ratio = np.clip((lit @ LUMINANCE) / np.maximum(level, 1e-6), 0, 1)
+    ratios = np.where(colors > 1 / 255, np.clip(lit / np.maximum(colors, 1 / 255), 0, 1), ratio[:, None])
     mask_weights = weights * (0.02 + target)
     fitted = gradient.fit(samples, ratio, mask_weights, fit_guesses(samples, ratio, mask_weights), layer.rim,
                           quick=quick)
-    grays = gradient.stops_for(fitted, samples, ratio[:, None], mask_weights)
+    channel_weights = weights[:, None] * (0.02 + colors)
+    tones = gradient.tinted_stops(fitted, samples, ratios, channel_weights, np.ones(3), 1e-4)
     mask_name = svg_id("BL", "Cone", number)
-    defs.append(radial_gradient(mask_name, fitted, np.repeat(grays, 3, axis=1)))
+    defs.append(radial_gradient(mask_name, fitted, tones))
     clip_name = svg_id("BL", "Clip", number)
     # Grown slightly, so neighbouring surfaces leave no hairline between them.
     grown = path_data([geometry.grow(loop, 0.5) for loop in region_loops(verts, layer.cells)])
@@ -636,24 +706,36 @@ def bounce_layers(scene, camera, visible, view, entries, lights, tree, verts, ba
         missing = np.clip((wanted - below) / np.maximum(1 - below, 0.06), 0, 1)
         if len(samples) >= 6:
             missing = np.clip(missing, 0, np.percentile(missing, 99.5, axis=0))
-        shape = loops if surface.faceted else [geometry.grow(loop, bounce.SEAM) for loop in loops]
+        shape = loops if surface.faceted else [geometry.grow(loop, 0.5) for loop in loops]
         area = region_area(verts, surface.cells)
         layer_count = bounce.LAYERS if area > bounce.BIG * camera.width * camera.height else 1
         pools = [p for p in (cone_ellipse(camera, light, surface) for light in lights) if p]
         # Screen blending hides changes over bright paint, so they matter less there.
-        seen = np.maximum(1 - below, 0) @ LUMINANCE
+        room = np.maximum(1 - below, 0)
+        seen = room @ LUMINANCE
+        channel_weights = room ** 2 + 0.002
+        # The hue of this surface's bounce, judged where it can actually be seen.
+        level = missing @ LUMINANCE
+        weight = (channel_weights * level[:, None] ** 2).sum(axis=0)
+        tint = np.where(weight > 1e-9,
+                        (channel_weights * missing * level[:, None]).sum(axis=0) / np.maximum(weight, 1e-9), 1.0)
         for pass_number in range(layer_count):
             group = "Bounced" if pass_number == 0 else "Bounced_detail"
             level = missing @ LUMINANCE
             if (level * seen).max() < (1 / 255 if pass_number == 0 else bounce.FAINT):
                 break
-            weights = seen ** 2 + 0.002
+            weights = channel_weights.mean(axis=1)
+            # Later gradients only add brightness, in the surface's own hue.
+            pull = bounce.PULL if pass_number == 0 else 10.0
             visible_part = missing[seen > 0.04] if (seen > 0.04).any() else missing
             flat = len(samples) < 40 or np.ptp(np.percentile(visible_part, (3, 97), axis=0), axis=0).max() <= bounce.FLAT
             if flat:
                 if pass_number:
                     break
-                drawn = np.tile(np.median(visible_part, axis=0), (len(samples), 1))
+                typical = np.median(visible_part, axis=0)
+                prior = tint * (typical @ LUMINANCE)
+                trust = channel_weights.mean(axis=0)
+                drawn = np.tile((trust * typical + 0.05 * prior) / (trust + 0.05), (len(samples), 1))
                 fill = hex_color(drawn[0])
             else:
                 top = max(float(np.percentile(level[seen > 0.04] if (seen > 0.04).any() else level, 99.5)), 1e-3)
@@ -662,7 +744,8 @@ def bounce_layers(scene, camera, visible, view, entries, lights, tree, verts, ba
                 quick = area < SMALL_AREA
                 bias = 4.0 if pass_number < layer_count - 1 else 1.0
                 fitted = gradient.fit(samples, target, weights, guesses, quick=quick, under=bias, smooth=bounce.SMOOTH)
-                colors = gradient.stops_for(fitted, samples, missing, weights, bias, bounce.SMOOTH)
+                colors = gradient.tinted_stops(fitted, samples, missing, channel_weights, tint, pull,
+                                               bias, bounce.SMOOTH)
                 offsets = gradient.offsets_at(fitted[0], samples)
                 drawn = np.column_stack([np.interp(offsets, gradient.OFFSETS, c) for c in colors.T])
                 name = svg_id("BL", "Bounce", pass_number, number)
@@ -789,6 +872,10 @@ def export(context, path, include_reference=False, lighting="DIRECT"):
     outputs = output_paths(path, lighting)
     bounce_defs, bounce_lines = [], []
     if any(bounced for _, bounced in outputs):
+        eevee = scene.render.engine.startswith("BLENDER_EEVEE")
+        if eevee and not getattr(scene.eevee, "use_raytracing", True):
+            warnings.add("EEVEE has Raytracing turned off, so there is no bounced light to copy. "
+                         "Turn it on in Render properties and export again")
         try:
             bounce_defs, bounce_lines = bounce_layers(
                 scene, camera, visible, view, entries, lights, tree, verts, base_linear)

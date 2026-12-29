@@ -2,6 +2,8 @@
 
 import numpy as np
 
+LUMINANCE = np.array((0.2126, 0.7152, 0.0722))
+
 # Stops are packed toward the rim, where spotlight edges change fastest.
 OFFSETS = 1.0 - (1.0 - np.linspace(0.0, 1.0, 25)) ** 1.4
 
@@ -45,7 +47,7 @@ _STEPS = np.array(((1.0, -1.0, 0.0), (0.0, 1.0, -1.0)))
 FLAT_END = _STEPS.T @ _STEPS * 2e-3
 
 
-def solve_stops(t, values, weights, dark_rim=False, smooth=1.0):
+def solve_stops(t, values, weights, dark_rim=False, smooth=1.0, prior=None, pull=0.0):
     """Weighted least squares for the stop values, lightly smoothed."""
     count = len(OFFSETS)
     low = np.clip(np.searchsorted(OFFSETS, t, side="right") - 1, 0, count - 2)
@@ -65,6 +67,9 @@ def solve_stops(t, values, weights, dark_rim=False, smooth=1.0):
     matrix[index[1:], index[:-1]] += beside
     target = (np.bincount(low, weights * rest * values, count)
               + np.bincount(low + 1, weights * high * values, count))
+    if prior is not None:
+        matrix[index, index] += pull
+        target += pull * prior
     free = count - 1 if dark_rim else count  # a dark rim pins the last stop to zero
     stops = np.zeros(count)
     stops[:free] = np.clip(np.linalg.solve(matrix[:free, :free], target[:free]), 0.0, 1.0)
@@ -195,6 +200,33 @@ def stops_for(fitted, samples, channels, weights, under=1.0, smooth=1.0):
             stops = solve_stops(t, channel, np.where(over, weights * under, weights), dark, smooth)[0]
         columns.append(stops)
     return np.column_stack(columns)
+
+
+def tinted_stops(fitted, samples, channels, weights, tint, pull, under=1.0, smooth=1.0):
+    """Stop colours that keep one hue unless the data clearly says otherwise.
+
+    Fitting red, green and blue on their own lets them drift apart wherever one
+    is already near white, which shows as coloured streaks. So the brightness
+    is fitted first, and each channel is drawn toward `tint` times that.
+
+    `weights` is (N, 3): how much each channel can be seen at each sample.
+    """
+    params, dark = fitted
+    t = offsets_at(params, samples)
+    overall = weights.mean(axis=1)
+    scale = overall.sum()
+    level = channels @ LUMINANCE
+
+    def solve(values, w, prior=None):
+        stops = solve_stops(t, values, w, dark, smooth, prior, pull)[0]
+        if under != 1.0:
+            over = np.interp(t, OFFSETS, stops) > values
+            stops = solve_stops(t, values, np.where(over, w * under, w), dark, smooth, prior, pull)[0]
+        return stops
+
+    base = solve(level, overall / scale)
+    return np.column_stack([solve(channels[:, c], weights[:, c] / scale, np.clip(base * tint[c], 0, 1))
+                            for c in range(3)])
 
 
 def describe(fitted):

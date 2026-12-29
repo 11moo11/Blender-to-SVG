@@ -56,6 +56,9 @@ for name, limit in LIMITS.items():
     svg = os.path.join(out, name + ".svg")
     scene.svg_light_export.filepath = svg
     scene.svg_light_export.lighting = "BOTH"
+    # The bounced export copies the scene's own light path settings.
+    scene.cycles.max_bounces = 8
+    scene.cycles.diffuse_bounces = 4
     before = (scene.render.engine, scene.cycles.samples, scene.cycles.max_bounces,
               scene.render.resolution_percentage, scene.render.filepath)
     start = time.time()
@@ -64,9 +67,10 @@ for name, limit in LIMITS.items():
     assert before == (scene.render.engine, scene.cycles.samples, scene.cycles.max_bounces,
                       scene.render.resolution_percentage, scene.render.filepath), "render settings not restored"
 
+    # The direct version is held against a render without reflected light.
+    scene.cycles.max_bounces = 0
     compare(name, svg, scene, limit)
 
-    # The bounced version is held against a render with reflected light.
     scene.cycles.max_bounces = 8
     scene.cycles.diffuse_bounces = 4
     scene.cycles.samples = 256

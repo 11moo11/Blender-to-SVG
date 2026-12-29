@@ -45,8 +45,9 @@ token is only needed if the repository is made private again.
    (`BL-Sync`). Put your own artwork on other layers: edits made inside
    `BL-Sync` are lost on the next sync.
 
-Bounced renders a small Cycles image first, so Blender pauses while it works.
-Your render settings are put back afterwards.
+Bounced renders a small image first with the scene's own render engine, so
+Blender pauses while it works and you get as much bounce as your rendered view
+shows. Your render settings are put back afterwards.
 
 Keep the Illustrator document in **RGB** while working.
 
@@ -90,8 +91,9 @@ Objects hidden in the viewport (the eye icon) are not exported.
   Principled works, but its highlights are dropped.
 - Set each light's **Radius** to 0, since shadows export with hard edges.
 - Keep the world dark or flat.
-- Bounced uses the scene's Cycles light path settings. If diffuse bounces are
-  set to 0, it uses 4.
+- In EEVEE, turn on **Raytracing** (Render properties), or there is no bounced
+  light to copy. EEVEE's softer bounce also converts more faithfully than
+  Cycles', which can show faint rings across large walls.
 
 ## Test
 
@@ -106,6 +108,6 @@ python tests/run_test.py /tmp/svg-test
 
 `tests/test_updater.py` checks the updater against a local stand-in for GitHub.
 
-On both scenes, either way, the mean difference from the render is about 2 out
-of 255.
+On both scenes, either way, the mean difference from the render is a few levels
+out of 255.
 The Illustrator script has not yet been checked inside Illustrator.
