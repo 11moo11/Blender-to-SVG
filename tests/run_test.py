@@ -19,34 +19,44 @@ from PIL import Image  # noqa: E402
 import blender_svg_export  # noqa: E402
 import make_scene  # noqa: E402
 
+# The most each scene's export may differ from its render, out of 255 on average.
+LIMITS = {"stage": 3.5, "monkey": 3.5}
+
 out = os.path.abspath(sys.argv[1])
 transform = sys.argv[2] if len(sys.argv) > 2 else "Standard"
 os.makedirs(out, exist_ok=True)
+failed = []
 
-scene = make_scene.build(transform)
-blender_svg_export.register()
-svg = os.path.join(out, "scene.svg")
-scene.svg_light_export.filepath = svg
-start = time.time()
-assert bpy.ops.svgle.export() == {"FINISHED"}
-print("export: %.1fs, %d KB" % (time.time() - start, os.path.getsize(svg) // 1024))
+for name, limit in LIMITS.items():
+    scene = make_scene.build(transform) if name == "stage" else make_scene.build_monkey()
+    if not hasattr(bpy.types.Scene, "svg_light_export"):
+        blender_svg_export.register()
+    svg = os.path.join(out, name + ".svg")
+    scene.svg_light_export.filepath = svg
+    start = time.time()
+    assert bpy.ops.svgle.export() == {"FINISHED"}
+    seconds = time.time() - start
 
-scene.render.filepath = os.path.join(out, "render.png")
-bpy.ops.render.render(write_still=True)
+    render, raster = os.path.join(out, name + "_render.png"), os.path.join(out, name + "_svg.png")
+    scene.render.filepath = render
+    bpy.ops.render.render(write_still=True)
+    subprocess.run(["node", os.path.join(ROOT, "tests", "rasterize.js"), svg, raster], check=True)
 
-subprocess.run(["node", os.path.join(ROOT, "tests", "rasterize.js"), svg, os.path.join(out, "svg.png")], check=True)
+    a = np.array(Image.open(render).convert("RGB"), float)
+    b = np.array(Image.open(raster).convert("RGB"), float)
+    difference = np.abs(a - b).max(axis=2)
+    print("%s: export %.1fs, %d KB, difference mean %.2f, 99th percentile %.1f (limit %.1f)" % (
+        name, seconds, os.path.getsize(svg) // 1024, difference.mean(), np.percentile(difference, 99), limit))
+    if difference.mean() > limit:
+        failed.append(name)
+    Image.fromarray(np.clip(difference * 5, 0, 255).astype(np.uint8)).save(os.path.join(out, name + "_difference_x5.png"))
+    sheet = Image.new("RGB", (a.shape[1] * 2 + 16, a.shape[0]), "white")
+    sheet.paste(Image.open(render), (0, 0))
+    sheet.paste(Image.open(raster), (a.shape[1] + 16, 0))
+    sheet.save(os.path.join(out, name + "_side_by_side.png"))
 
-a = np.array(Image.open(os.path.join(out, "render.png")).convert("RGB"), float)
-b = np.array(Image.open(os.path.join(out, "svg.png")).convert("RGB"), float)
-difference = np.abs(a - b).max(axis=2)
-print("difference (0-255): mean %.2f, median %.1f, 95th %.1f, 99th %.1f" % (
-    difference.mean(), np.median(difference), np.percentile(difference, 95), np.percentile(difference, 99)))
-Image.fromarray(np.clip(difference * 5, 0, 255).astype(np.uint8)).save(os.path.join(out, "difference_x5.png"))
-sheet = Image.new("RGB", (a.shape[1] * 2 + 16, a.shape[0]), "white")
-sheet.paste(Image.open(os.path.join(out, "render.png")), (0, 0))
-sheet.paste(Image.open(os.path.join(out, "svg.png")), (a.shape[1] + 16, 0))
-sheet.save(os.path.join(out, "side_by_side.png"))
+print("FAILED: " + ", ".join(failed) if failed else "all scenes within limits")
 
 # The bpy module can hang while shutting down, so leave directly.
 sys.stdout.flush()
-os._exit(0)
+os._exit(1 if failed else 0)

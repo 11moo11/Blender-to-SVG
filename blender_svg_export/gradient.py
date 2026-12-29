@@ -119,7 +119,7 @@ def _start(cx, cy, a, b, angle, focus):
     return np.array([cx, cy, np.log(a), np.log(b), angle, u, v])
 
 
-def fit(samples, values, weights, guesses, rim=None):
+def fit(samples, values, weights, guesses, rim=None, quick=False):
     """samples (N,2) pixels, values 0..1, guesses: [(cx, cy, a, b, angle, focus_xy)].
 
     `rim` is the ellipse where the light ends (a soft spotlight), if known.
@@ -140,12 +140,14 @@ def fit(samples, values, weights, guesses, rim=None):
         for scale in (0.6, 1.0, 2.0):
             starts.append(_start(cx, cy, a * scale, b * scale, angle, focus))
     starts.sort(key=score)
-    starts = starts[:2]
+    starts = starts[:1 if quick else 2]
 
     def refine(start):
         size = np.exp(min(start[2], start[3]))
         steps = [size * 0.2, size * 0.2, 0.3, 0.3, 0.3, 0.3, 0.3]
-        params, _ = _nelder_mead(score, start, steps, 250)
+        params, value = _nelder_mead(score, start, steps, 60 if quick else 250)
+        if quick:
+            return params, value
         return _nelder_mead(score, params, [s * 0.3 for s in steps], 150)
 
     best, best_score = None, np.inf

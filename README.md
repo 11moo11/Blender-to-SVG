@@ -64,7 +64,7 @@ Shadows are cut out of the light shapes, with hard edges.
 - Area lights, image textures, world textures
 - Volumetric beams and fog, depth of field, motion blur, bloom, grain,
   compositor effects
-- Smooth shading: curved models come out faceted and make heavy files
+- Smooth shading: curved models come out faceted, as many small paths
 - Contact shading from the world light is averaged to one value per surface
 
 Objects hidden in the viewport (the eye icon) are not exported.
@@ -78,8 +78,9 @@ Objects hidden in the viewport (the eye icon) are not exported.
 
 ## Test
 
-`tests/run_test.py` builds a small stage, exports it, renders it with Cycles
-(direct light only) and draws the SVG in headless Chromium to compare them.
+`tests/run_test.py` exports two scenes (a small stage, and a monkey head in a
+corner), renders them with Cycles (direct light only), draws each SVG in
+headless Chromium and fails if a picture differs too much.
 It needs `bpy`, `numpy`, `pillow` and Node's `playwright`.
 
 ```bash
@@ -88,6 +89,5 @@ python tests/run_test.py /tmp/svg-test
 
 `tests/test_updater.py` checks the updater against a local stand-in for GitHub.
 
-On the test scene the mean difference from the render is about 2 out of 255
-(Blender 4.5 LTS and 5.3). The Illustrator script has not yet been run inside
-Illustrator.
+On both scenes the mean difference from the render is about 2 out of 255.
+The Illustrator script has not yet been checked inside Illustrator.

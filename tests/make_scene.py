@@ -97,3 +97,32 @@ def build(view_transform="Standard"):
     scene.cycles.max_bounces = 0
     scene.cycles.diffuse_bounces = 0
     return scene
+
+
+def build_monkey():
+    """A monkey head joined to a floor and wall, under a hard, narrow spotlight.
+
+    Its hundreds of overlapping and bent faces once broke the export completely.
+    """
+    scene = build()
+    for obj in list(scene.collection.all_objects):
+        if obj.type != "CAMERA":
+            bpy.data.objects.remove(obj)
+    bpy.ops.mesh.primitive_monkey_add(size=2, location=(-1.6, 2.0, 0.8), rotation=(-0.5, 0.2, 0.5))
+    monkey = bpy.context.object
+    plain = material("plain", (0.8, 0.8, 0.8))
+    monkey.data.materials.append(plain)
+    floor = shape("floor", [(-12, -12, 0), (12, -12, 0), (12, 3, 0), (-12, 3, 0)], plain)
+    wall = shape("wall", [(-12, 3, 0), (12, 3, 0), (12, 3, 12), (-12, 3, 12)], plain)
+    bpy.ops.object.select_all(action="DESELECT")
+    for obj in (monkey, floor, wall):
+        obj.select_set(True)
+    bpy.context.view_layer.objects.active = monkey
+    bpy.ops.object.join()
+    scene.camera.location = (2.5, -7, 3.5)
+    aim(scene.camera, (0, 1.8, 0.7))
+    light("Spot", "SPOT", (1.0, -3, 5), (1, 1, 1), 4000, target=(0.6, 2.2, 0.3),
+          spot_size=math.radians(35), spot_blend=0.15)
+    scene.world.node_tree.nodes["Background"].inputs["Color"].default_value = (0.05, 0.05, 0.05, 1)
+    scene.render.resolution_x, scene.render.resolution_y = 1920, 1080
+    return scene

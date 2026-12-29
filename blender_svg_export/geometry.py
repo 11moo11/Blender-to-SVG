@@ -72,20 +72,42 @@ class Camera:
         return self.screen(np.array(verts))
 
     def segment(self, a, b):
-        verts = self.clip_space([a, b])
-        start, end = 0.0, 1.0
+        projected = self.segments(np.array([a]), np.array([b]))
+        return projected[0] if projected else None
+
+    def segments(self, starts, ends, low=None, high=None):
+        """Project 3D segments, clipped to the view and to an optional screen box."""
+        first, second = self.clip_space(starts), self.clip_space(ends)
+        t0, t1 = np.zeros(len(first)), np.ones(len(first))
+        visible = np.ones(len(first), dtype=bool)
         for plane in FRUSTUM:
-            da, db = float(plane @ verts[0]), float(plane @ verts[1])
-            if da < 0 and db < 0:
-                return None
-            if da < 0:
-                start = max(start, da / (da - db))
-            elif db < 0:
-                end = min(end, da / (da - db))
-        if start >= end:
-            return None
-        delta = verts[1] - verts[0]
-        return self.screen(np.array([verts[0] + delta * start, verts[0] + delta * end]))
+            visible, t0, t1 = _clip(first @ plane, second @ plane, visible, t0, t1)
+        keep = visible & (t0 < t1)
+        if not keep.any():
+            return []
+        delta = second[keep] - first[keep]
+        a = self.screen(first[keep] + delta * t0[keep, None])
+        b = self.screen(first[keep] + delta * t1[keep, None])
+        if low is not None:
+            t0, t1 = np.zeros(len(a)), np.ones(len(a))
+            visible = np.ones(len(a), dtype=bool)
+            for axis in (0, 1):
+                for sign, limit in ((1, low[axis] - 0.5), (-1, high[axis] + 0.5)):
+                    visible, t0, t1 = _clip(sign * (a[:, axis] - limit), sign * (b[:, axis] - limit), visible, t0, t1)
+            keep = visible & (t0 < t1)
+            delta = (b - a)[keep]
+            a, b = a[keep] + delta * t0[keep, None], a[keep] + delta * t1[keep, None]
+        return list(np.stack((a, b), axis=1))
+
+
+def _clip(da, db, visible, t0, t1):
+    """One step of clipping segments to the side where the distance is positive."""
+    visible = visible & ~((da < 0) & (db < 0))
+    change = np.where(da == db, 1.0, da - db)
+    crossing = da / change
+    t0 = np.where((da < 0) & (db >= 0), np.maximum(t0, crossing), t0)
+    t1 = np.where((db < 0) & (da >= 0), np.minimum(t1, crossing), t1)
+    return visible, t0, t1
 
 
 def signed_area(points):
@@ -96,28 +118,26 @@ def signed_area(points):
 def arrangement(polygons, segments):
     """Cut the plane along every polygon edge and segment.
 
-    Returns vertices (N, 2), triangles, and for each triangle the indices of the
-    polygons that contain it.
+    Returns vertices (N, 2) and counter-clockwise triangles. Blender can also say
+    which input faces cover each triangle, but that is wrong when many faces
+    overlap, so visibility is worked out with rays instead.
     """
-    verts, faces, edges = [], [], []
-    for polygon in polygons:
-        if signed_area(polygon) < 0:
-            polygon = polygon[::-1]
+    verts, edges = [], []
+    outlines = [(polygon, True) for polygon in polygons] + [(segment, False) for segment in segments]
+    for points, closed in outlines:
         start = len(verts)
-        verts.extend(Vector((float(x), float(y))) for x, y in polygon)
-        faces.append(list(range(start, len(verts))))
-    for segment in segments:
-        start = len(verts)
-        verts.extend(Vector((float(x), float(y))) for x, y in segment)
-        edges.append((start, start + 1))
-    out_verts, _, triangles, _, _, origins = delaunay_2d_cdt(verts, edges, faces, 0, 1e-3, True)
+        verts.extend(Vector((float(x), float(y))) for x, y in points)
+        edges.extend((i, i + 1) for i in range(start, len(verts) - 1))
+        if closed:
+            edges.append((len(verts) - 1, start))
+    out_verts, _, triangles, _, _, _ = delaunay_2d_cdt(verts, edges, [], 0, 1e-3, False)
     points = np.array([(v.x, v.y) for v in out_verts], dtype=float)
     fixed = []
     for tri in triangles:
         a, b, c = (points[i] for i in tri)
         cross = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
         fixed.append(tuple(tri) if cross >= 0 else (tri[0], tri[2], tri[1]))
-    return points, fixed, origins
+    return points, fixed
 
 
 def outline(points, triangles):
@@ -152,6 +172,16 @@ def outline(points, triangles):
             if len(loop) >= 3:
                 loops.append(loop)
     return loops
+
+
+def grow(loop, amount):
+    """Move an outline outward. Loops run with the filled side on their left."""
+    edge = np.roll(loop, -1, axis=0) - loop
+    edge /= np.maximum(np.hypot(edge[:, 0], edge[:, 1]), 1e-9)[:, None]
+    normal = np.column_stack((edge[:, 1], -edge[:, 0]))
+    before = np.roll(normal, 1, axis=0)
+    spread = np.maximum(1 + np.sum(normal * before, axis=1), 0.5)  # limits sharp corners
+    return loop + (normal + before) / spread[:, None] * amount
 
 
 def _simplify(loop, tolerance=0.02):

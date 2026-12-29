@@ -26,7 +26,7 @@ class Face:
     material: Material
     points: list  # world-space Vectors
     normal: Vector
-    edge_keys: list  # mesh edge index for each point -> next point
+    edge_keys: list  # the mesh vertices joining each point to the next
     draws: bool
     casts: bool
 
@@ -89,6 +89,15 @@ def _newell_normal(points):
     return normal.normalized() if normal.length > 1e-12 else None
 
 
+def _is_flat(points):
+    normal = _newell_normal(points)
+    if normal is None or len(points) < 4:
+        return True
+    centre = sum(points, Vector()) / len(points)
+    size = max((p - centre).length for p in points)
+    return max(abs((p - centre).dot(normal)) for p in points) <= size * 1e-4
+
+
 def renderable_objects(collection, found=None):
     """Objects reachable through at least one collection that is enabled for rendering."""
     found = set() if found is None else found
@@ -125,18 +134,26 @@ def collect_faces(depsgraph, warnings):
         owner += 1
         coords = [matrix @ v.co for v in mesh.vertices]
         slots = obj.material_slots
+        mesh.calc_loop_triangles()
+        triangles = {}
+        for triangle in mesh.loop_triangles:
+            triangles.setdefault(triangle.polygon_index, []).append(list(triangle.vertices))
         for polygon in mesh.polygons:
-            points = [coords[i] for i in polygon.vertices]
-            normal = _newell_normal(points)
-            if normal is None:
-                continue
+            corners = list(polygon.vertices)
             index = polygon.material_index
             mat = slots[index].material if index < len(slots) else None
             key = mat.name_full if mat else ""
             if key not in materials:
                 materials[key] = material_info(mat.original if mat else None, warnings)
-            keys = [mesh.loops[i].edge_index for i in polygon.loop_indices]
-            faces.append(Face(obj.name, owner, materials[key], points, normal, keys, draws, casts))
+            # A bent face is not one plane: use the triangles Blender renders.
+            pieces = [corners] if _is_flat([coords[i] for i in corners]) else triangles.get(polygon.index, [])
+            for piece in pieces:
+                points = [coords[i] for i in piece]
+                normal = _newell_normal(points)
+                if normal is None:
+                    continue
+                keys = [frozenset((a, b)) for a, b in zip(piece, piece[1:] + piece[:1])]
+                faces.append(Face(obj.name, owner, materials[key], points, normal, keys, draws, casts))
         obj.to_mesh_clear()
     return faces
 
