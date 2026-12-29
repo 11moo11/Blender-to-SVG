@@ -16,7 +16,7 @@ from mathutils import Vector
 from mathutils.bvhtree import BVHTree
 from mathutils.geometry import barycentric_transform
 
-from . import bounce, geometry, gradient
+from . import bounce, cutout, geometry, gradient
 from .scene import collect_faces, collect_lights, to_display, world_radiance
 
 MIN_REGION_AREA = 0.3  # square pixels
@@ -1098,9 +1098,11 @@ def export(context, path, include_reference=False, lighting="DIRECT", solid=Fals
     depsgraph = context.evaluated_depsgraph_get()
     warnings = set()
     camera = build_camera(context, depsgraph)
-    faces = collect_faces(depsgraph, warnings)
+    copies = {}
+    faces = collect_faces(depsgraph, warnings, copies)
     lights = collect_lights(depsgraph, warnings)
     ambient = world_radiance(scene, warnings)
+    faces = cutout.apply(context, camera, faces, copies, warnings)
 
     surfaces, polygons, entries = build_surfaces(camera, faces)
     if not surfaces:

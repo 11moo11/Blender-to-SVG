@@ -5,6 +5,7 @@
 """
 
 import os
+import re
 import subprocess
 import sys
 import time
@@ -20,14 +21,14 @@ import blender_svg_export  # noqa: E402
 import make_scene  # noqa: E402
 
 # The most each export may differ from its render, out of 255 on average.
-LIMITS = {"stage": 3.5, "monkey": 3.5, "smooth": 5.0}
+LIMITS = {"stage": 3.5, "monkey": 3.5, "smooth": 5.0, "cutout": 4.0}
 # A bright white room in Cycles is the hardest case for bounced light: only a few
 # gradients stand in for reflections off every wall.
 BOUNCED_LIMITS = dict(LIMITS, smooth=8.5)
 # Solid fills cannot match pixel for pixel, but the picture's average colour must.
 SOLID_LIMIT = 4.0
 BUILDERS = {"stage": lambda: make_scene.build(transform), "monkey": make_scene.build_monkey,
-            "smooth": make_scene.build_smooth}
+            "smooth": make_scene.build_smooth, "cutout": make_scene.build_cutout}
 
 out = os.path.abspath(sys.argv[1])
 transform = sys.argv[2] if len(sys.argv) > 2 else "Standard"
@@ -98,6 +99,13 @@ for name, limit in LIMITS.items():
         print("smooth: %d shapes" % shapes)
         if shapes > 8:
             failed.append("smooth shapes")
+    if name == "cutout":
+        # The card must be traced around its picture, ring-shaped hole and all.
+        outline = re.search(r'id="BL-Shape-card-\d+"[^>]*? d="([^"]+)"', open(svg).read())
+        rings = outline.group(1).count("M") if outline else 0
+        print("cutout: card drawn as %d outlines" % rings)
+        if rings < 3:
+            failed.append("cutout outline")
 
     scene.cycles.max_bounces = 8
     scene.cycles.diffuse_bounces = 4

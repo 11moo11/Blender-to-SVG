@@ -18,6 +18,8 @@ class Material:
     name: str
     albedo: np.ndarray  # linear RGB that lights multiply
     emission: np.ndarray  # linear RGB added regardless of lights
+    see_through: bool = False  # may have parts that let the view and light past
+    glossy: bool = False  # a Principled shader, which adds a little sheen
 
 
 @dataclass
@@ -31,6 +33,7 @@ class Face:
     draws: bool
     casts: bool
     normals: list = None  # one per point, only where Blender shades the face as curved
+    source: tuple = None  # (mesh copy, object colour, world matrix), only for see-through materials
 
 
 @dataclass
@@ -48,11 +51,44 @@ class Light:
     shadows: bool = True
 
 
+def shader_nodes(tree):
+    """The nodes that feed the material's output, including all inside any node groups."""
+    waiting = [n for n in tree.nodes if n.type == "OUTPUT_MATERIAL" and n.is_active_output][:1]
+    seen = set()
+    while waiting:
+        node = waiting.pop()
+        if node.as_pointer() in seen:
+            continue
+        seen.add(node.as_pointer())
+        yield node
+        if node.type == "GROUP" and node.node_tree:
+            waiting.extend(node.node_tree.nodes)
+        waiting.extend(link.from_node for socket in node.inputs for link in socket.links)
+
+
+def can_be_see_through(mat):
+    """Whether any of a material might not be solid."""
+    if mat is None or not mat.node_tree:
+        return False
+    for node in shader_nodes(mat.node_tree):
+        if node.type in {"BSDF_TRANSPARENT", "BSDF_GLASS"}:
+            return True
+        if node.type == "BSDF_PRINCIPLED":
+            alpha, glass = node.inputs["Alpha"], node.inputs["Transmission Weight"]
+            if alpha.is_linked or alpha.default_value < 0.999 or glass.is_linked or glass.default_value > 0.5:
+                return True
+    return False
+
+
 def material_info(mat, warnings):
     if mat is None:
         return Material("default", np.full(3, 0.8), np.zeros(3))
     albedo = np.array(mat.diffuse_color[:3])
     emission = np.zeros(3)
+    see_through = can_be_see_through(mat)
+    glossy = see_through and any(n.type == "BSDF_PRINCIPLED" for n in shader_nodes(mat.node_tree))
+    if see_through:
+        warnings = set()  # its colour is taken from a render, not read from the nodes
     node = None
     if mat.node_tree:
         outputs = [n for n in mat.node_tree.nodes if n.type == "OUTPUT_MATERIAL" and n.is_active_output]
@@ -79,7 +115,7 @@ def material_info(mat, warnings):
             emission = color_of(node.inputs["Emission Color"]) * strength
     else:
         warnings.add("Material '%s' has an unsupported shader; its viewport colour is used" % mat.name)
-    return Material(mat.name, albedo, emission)
+    return Material(mat.name, albedo, emission, see_through, glossy)
 
 
 def _newell_normal(points):
@@ -110,7 +146,30 @@ def renderable_objects(collection, found=None):
     return found
 
 
-def collect_faces(depsgraph, warnings):
+def keep_mesh(obj, mesh, copies):
+    """A lasting copy of an evaluated mesh, one for all instances that look the same."""
+    looks = np.empty(len(mesh.vertices) * 3, np.float32)
+    mesh.vertices.foreach_get("co", looks)
+    looks = [looks.tobytes()]
+    for layer in mesh.uv_layers:
+        uv = np.empty(len(mesh.loops) * 2, np.float32)
+        layer.uv.foreach_get("vector", uv)
+        looks.append(uv.tobytes())
+    materials = [slot.material.original if slot.material else None for slot in obj.material_slots]
+    key = (len(mesh.polygons), tuple(looks), tuple(m.name_full if m else "" for m in materials))
+    if key not in copies:
+        copy = mesh.copy()
+        for i, material in enumerate(materials):
+            if i < len(copy.materials):
+                copy.materials[i] = material
+            else:
+                copy.materials.append(material)
+        copies[key] = (copy, tuple(obj.color))
+    return copies[key]
+
+
+def collect_faces(depsgraph, warnings, copies):
+    """Faces of everything renderable. See-through meshes are also copied into `copies`."""
     faces = []
     materials = {}
     owner = 0
@@ -134,6 +193,7 @@ def collect_faces(depsgraph, warnings):
         if mesh is None:
             continue
         owner += 1
+        kept = None
         coords = [matrix @ v.co for v in mesh.vertices]
         slots = obj.material_slots
         mesh.calc_loop_triangles()
@@ -167,7 +227,12 @@ def collect_faces(depsgraph, warnings):
                     if sum(normals, Vector()).dot(normal) < 0:  # mirrored object
                         normals = [-n for n in normals]
                 keys = [frozenset((a, b)) for a, b in zip(piece, piece[1:] + piece[:1])]
-                faces.append(Face(obj.name, owner, materials[key], points, normal, keys, draws, casts, normals))
+                source = None
+                if materials[key].see_through:
+                    kept = kept or keep_mesh(obj, mesh, copies)
+                    source = (*kept, matrix)
+                faces.append(Face(obj.name, owner, materials[key], points, normal, keys, draws, casts,
+                                  normals, source))
         obj.to_mesh_clear()
     return faces
 

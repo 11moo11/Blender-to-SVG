@@ -3,6 +3,7 @@
 import math
 
 import bpy
+import numpy as np
 from mathutils import Vector
 
 
@@ -159,4 +160,36 @@ def build_smooth():
     light("Fill", "POINT", (3.5, -1.0, 2.5), (0.2, 0.5, 1.0), 150)
     scene.world.node_tree.nodes["Background"].inputs["Color"].default_value = (0.04, 0.04, 0.045, 1)
     scene.render.resolution_x, scene.render.resolution_y = 1280, 800
+    return scene
+
+
+def build_cutout():
+    """A card cut out by its picture's alpha, in front of the stage."""
+    scene = build()
+    size = 256
+    y, x = np.mgrid[0:size, 0:size] / size - 0.5
+    ring = np.hypot(x, y)
+    body = (np.abs(x) < 0.45) & (np.abs(y) < 0.32)
+    solid = body & ~((ring > 0.14) & (ring < 0.22))
+    pixels = np.zeros((size, size, 4), np.float32)
+    pixels[..., :3] = (0.8, 0.55, 0.1)
+    pixels[..., 3] = solid
+    picture = bpy.data.images.new("card", size, size, alpha=True)
+    picture.pixels.foreach_set(pixels.ravel())
+    picture.pack()
+
+    mat = bpy.data.materials.new("card")
+    mat.use_nodes = True
+    nodes = mat.node_tree.nodes
+    texture = nodes.new("ShaderNodeTexImage")
+    texture.image = picture
+    shader = nodes["Principled BSDF"]
+    mat.node_tree.links.new(texture.outputs["Color"], shader.inputs["Base Color"])
+    mat.node_tree.links.new(texture.outputs["Alpha"], shader.inputs["Alpha"])
+    shader.inputs["Roughness"].default_value = 1.0
+
+    bpy.ops.mesh.primitive_plane_add(size=3.6, location=(-0.3, -0.8, 1.9), rotation=(math.radians(90), 0, 0))
+    card = bpy.context.object
+    card.name = "card"
+    card.data.materials.append(mat)
     return scene

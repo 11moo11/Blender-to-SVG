@@ -87,13 +87,18 @@ as a single outline filled with gradients.
 | Perspective and orthographic cameras, lens shift | Yes |
 | Smooth shading | Yes, as gradients; simple forms match closely |
 | Text, curves, modifiers, instances | Yes, as their evaluated meshes |
+| Alpha and transparency on flat objects | Cut to the shape of the solid parts, holes and shadows included |
 
 ## What is not (yet)
 
 - Soft shadows, specular highlights and reflections
 - Bounced light is approximated with a few gradients per surface (one flat or
   simple fill on small facets), so fine contact shading is softened
-- Area lights, image textures, world textures
+- Area lights, world textures, and image textures (a see-through object gets
+  one averaged colour from its picture)
+- Partial transparency: whatever is over half solid is solid, the rest is gone.
+  A plain glass pane is left out
+- See-through objects that are not flat, which export as solid
 - Volumetric beams and fog, depth of field, motion blur, bloom, grain,
   compositor effects
 - Exact shading on complex smooth forms: a ring, a face or other twisting
@@ -110,14 +115,16 @@ Objects hidden in the viewport (the eye icon) are not exported.
   Principled works, but its highlights are dropped.
 - Set each light's **Radius** to 0, since shadows export with hard edges.
 - Keep the world dark or flat.
+- For cut-outs, use a flat plane per picture. Each one takes a second or two
+  longer to export.
 - In EEVEE, turn on **Raytracing** (Render properties), or there is no bounced
   light to copy. EEVEE's softer bounce also converts more faithfully than
   Cycles', which can show faint rings across large walls.
 
 ## Test
 
-`tests/run_test.py` exports three scenes (a small stage, a monkey head in a
-corner, and smooth-shaded shapes) both ways, renders them with Cycles, draws each SVG in headless
+`tests/run_test.py` exports four scenes (a small stage, a monkey head in a
+corner, smooth-shaded shapes, and a cut-out card) both ways, renders them with Cycles, draws each SVG in headless
 Chromium and fails if a picture differs too much.
 It needs `bpy`, `numpy`, `pillow` and Node's `playwright`.
 
