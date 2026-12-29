@@ -1,7 +1,7 @@
 # Blender to SVG
 
-Exports what the Blender camera sees as a layered SVG with gradient lighting,
-and syncs it into an Illustrator document.
+Exports what the Blender camera sees as a layered SVG, with the lighting as
+gradients or as solid fills, and syncs it into an Illustrator document.
 
 - `blender_svg_export/` – the Blender add-on (4.2 or newer)
 - `illustrator/Blender_Sync.jsx` – the Illustrator sync script
@@ -30,7 +30,8 @@ token is only needed if the repository is made private again.
 ## Use
 
 1. In Blender, press **N** in the 3D view and open the **SVG Export** tab.
-2. Choose a file and the **Lighting**. The panel lists what will be written:
+2. Choose a file, the **Lighting** and the **Fill**. The panel lists what will
+   be written:
 
    | Lighting | Writes (for `camera_view.svg`) | Shows |
    | --- | --- | --- |
@@ -38,9 +39,14 @@ token is only needed if the repository is made private again.
    | Bounced | `camera_view_bounced.svg` | Also light reflected between surfaces |
    | Both | the two files above | |
 
-3. In Illustrator, run **Blender Sync** and choose a file. The direct version
-   goes on the `Blender` layer and the bounced one on `Blender Bounced`; syncing
-   one hides the other.
+   | Fill | Gives |
+   | --- | --- |
+   | Gradients | Light fading across each shape, as in the render |
+   | Solid | One flat colour for each light on each shape: the average, with hard edges. Files end in `_solid.svg` |
+
+3. In Illustrator, run **Blender Sync** and choose a file. Each version gets its
+   own layer (`Blender`, `Blender Bounced`, `Blender Solid`, `Blender Bounced
+   Solid`); syncing one hides the others.
 4. After changing the scene, do both again. The script replaces its own group
    (`BL-Sync`). Put your own artwork on other layers: edits made inside
    `BL-Sync` are lost on the next sync.
@@ -62,6 +68,10 @@ Keep the Illustrator document in **RGB** while working.
 | `BL-Light-Bounced`, `BL-Light-Bounced_detail` | Bounced version only, set to Screen. Lower their opacity for less bounce |
 
 Shadows are cut out of the light shapes, with hard edges.
+
+With **Solid** fill, a soft spotlight edge becomes a hard one, placed halfway
+across the soft rim, and a smooth object splits into a lit side and a shadow
+side.
 
 **Smooth and flat shading** follow the model's setting in Blender (Shade Smooth,
 Shade Auto Smooth, Shade Flat). Flat-shaded models export as facets; smooth ones
@@ -118,5 +128,6 @@ python tests/run_test.py /tmp/svg-test
 `tests/test_updater.py` checks the updater against a local stand-in for GitHub.
 
 The mean difference from the render is a few levels out of 255, except about 7
-for the smooth shapes with bounced light.
+for the smooth shapes with bounced light. Solid fills are checked differently:
+no gradients, and the picture's average colour within 4 levels of the render.
 The Illustrator script has not yet been checked inside Illustrator.

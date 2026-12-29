@@ -26,6 +26,7 @@ FLAT_SMALL = 5 / 255  # colour change treated as flat in a small region
 FLAT_LARGE = 1.5 / 255
 FACETED = 8  # an object with more visible planes than this is a curved or detailed model
 CURVE_DETAIL = 12 / 255  # light a curved surface must still lack to get another gradient
+TERMINATOR = 0.12  # a curve facing a lamp less than this counts as its shadow side
 SMOOTH_STOPS = 8.0  # stop smoothing for a single gradient on a curve
 CURVE_GRADIENTS = 6  # most gradients for one lamp on one curved surface
 
@@ -176,7 +177,7 @@ def blocked(surface, light, tree, point, normal):
     else:
         ray = light.position - Vector(point)
         direction, distance = ray.normalized(), ray.length - 1e-3
-    if surface.smooth and direction.dot(Vector(normal)) <= 0.12:
+    if surface.smooth and direction.dot(Vector(normal)) <= TERMINATOR:
         return False  # facing away: already dark from its own shading
     start = Vector(point) + Vector(normal) * 1e-4 + direction * surface.reach
     return tree.ray_cast(start, direction, distance - surface.reach)[0] is not None
@@ -318,7 +319,7 @@ def cone_points(light, normal, offset, steps=180, angle=None):
     return points
 
 
-def cone_segments(camera, planes, light):
+def cone_segments(camera, planes, light, angle=None):
     """The outline of a spotlight's cone on every visible plane."""
     segments = []
     if light.kind != "SPOT" or light.half_angle >= math.pi / 2 - 1e-3:
@@ -326,11 +327,92 @@ def cone_segments(camera, planes, light):
     for surface, low, high in planes:
         if surface.smooth:
             continue  # the gradient fades curved surfaces, so no cut is needed
-        points = cone_points(light, surface.normal, surface.offset)
+        points = cone_points(light, surface.normal, surface.offset, angle=angle)
         pairs = [(a, b) for a, b in zip(points, points[1:]) if a is not None and b is not None]
         if pairs:
             starts, ends = np.array(pairs).transpose(1, 0, 2)
             segments.extend(camera.segments(starts, ends, low, high))
+    return segments
+
+
+def towards(light, points):
+    """Unit vectors from points (..., 3) to a light."""
+    if light.kind == "SUN":
+        return np.zeros_like(points) - np.array(light.direction)
+    ray = np.array(light.position) - points
+    return ray / np.maximum(np.linalg.norm(ray, axis=-1, keepdims=True), 1e-9)
+
+
+def solid_cone_cos(light):
+    """Where a solid spotlight shape ends: halfway across its soft edge."""
+    return min(1.0, light.cos_half + 0.5 / light.spot_smooth)
+
+
+def solid_lit(surface, light, points, normals):
+    """Where a light falls when it is drawn as a solid shape with a hard edge."""
+    lit = falloff(light, normals, points) > 0
+    if light.kind == "SPOT":
+        lit &= cone(light, points) >= 0.5
+    if surface.smooth:
+        lit &= np.sum(towards(light, points) * normals, axis=1) > TERMINATOR
+    return lit
+
+
+def finer(points, normals, parts=4):
+    """Split facets whose shading turns sharply, so a line across them can bend."""
+    sharp = np.min([np.sum(normals[:, i] * normals[:, i - 1], axis=1) for i in range(3)], axis=0) < 0.95
+    if not sharp.any():
+        return points, normals
+    corners = []  # weights of the three old corners at each new one
+    for i in range(parts):
+        for j in range(parts - i):
+            a, b, c, d = (i, j), (i + 1, j), (i, j + 1), (i + 1, j + 1)
+            corners.append((a, b, c))
+            if i + j < parts - 1:
+                corners.append((b, d, c))
+    weights = np.array([[(parts - i - j, i, j) for i, j in tri] for tri in corners], float) / parts
+    split = lambda values: np.einsum("tcw,fwx->ftcx", weights, values[sharp]).reshape(-1, 3, 3)
+    turned = split(normals)
+    turned /= np.maximum(np.linalg.norm(turned, axis=2, keepdims=True), 1e-9)
+    return (np.concatenate((points[~sharp], split(points))),
+            np.concatenate((normals[~sharp], turned)))
+
+
+def edge_segments(camera, surfaces, light):
+    """For solid fills, the lines on curved surfaces where a light stops.
+
+    They are where the shading turns away from the lamp and where a spotlight's
+    cone ends. Gradients fade across both, so only solid fills need them.
+    """
+    segments = []
+    for surface in surfaces:
+        if not surface.smooth:
+            continue
+        shown = [i for i, face in enumerate(surface.faces) if id(face) in surface.seen]
+        if not shown:
+            continue
+        points = np.array([surface.faces[i].points for i in shown], float)  # (faces, 3, 3)
+        normals = np.array([surface.normals[i] for i in shown], float)
+        points, normals = finer(points, normals)
+        unit = towards(light, points)
+        fields = [np.sum(unit * normals, axis=2) - TERMINATOR]
+        if light.kind == "SPOT":
+            fields.append(-(unit @ np.array(light.direction)) - solid_cone_cos(light))
+        for field in fields:
+            above = field > 0
+            mixed = above.any(axis=1) & ~above.all(axis=1)
+            if not mixed.any():
+                continue
+            corners, value, above = points[mixed], field[mixed], above[mixed]
+            # The line runs from one edge to another around the odd corner out.
+            lone = np.where(above.sum(axis=1) == 1, above.argmax(axis=1), (~above).argmax(axis=1))
+            rows = np.arange(len(lone))
+            ends = []
+            for step in (1, 2):
+                other = (lone + step) % 3
+                t = value[rows, lone] / (value[rows, lone] - value[rows, other])
+                ends.append(corners[rows, lone] + (corners[rows, other] - corners[rows, lone]) * t[:, None])
+            segments.extend(camera.segments(*ends))
     return segments
 
 
@@ -462,18 +544,22 @@ def sky_openness(surface, verts, camera, tree, rays=96):
     return open_rays / (len(world) * rays)
 
 
-def lit_cells(surface, light, tree, centres, points, normals, ignore_cone=False):
+def lit_cells(surface, light, tree, centres, points, normals, ignore_cone=False, solid=False):
     """Which of a surface's visible cells this light reaches.
 
     A curved surface keeps its dark side, which the gradient shades; only cast
-    shadows are cut out of it.
+    shadows are cut out of it. With solid fills the dark side is cut off too.
     """
-    lit = (falloff if ignore_cone else brightness)(light, normals, points) > 0
+    if solid:
+        lit = solid_lit(surface, light, points, normals)
+    else:
+        lit = (falloff if ignore_cone else brightness)(light, normals, points) > 0
+    shaded = surface.smooth and not solid
     if surface.smooth and not lit.any():
         return []
     result = []
     for cell, point, normal, reached in zip(surface.cells, points, normals, lit):
-        if not (reached or surface.smooth):
+        if not (reached or shaded):
             continue
         if light.shadows and tree is not None and blocked(surface, light, tree, point, normal):
             continue
@@ -613,7 +699,7 @@ class Layer:
     rim: tuple  # ellipse where the cone fades out, or None
 
 
-def plan_layers(camera, surfaces, lights, tree, verts, base_linear):
+def plan_layers(camera, surfaces, lights, tree, verts, base_linear, solid=False):
     """Work out where each light falls and which linear colours to convert.
 
     For every layer the batch holds three arrays of colours per sample: what is
@@ -629,10 +715,10 @@ def plan_layers(camera, surfaces, lights, tree, verts, base_linear):
         earlier = []  # (light, set of lit cell numbers)
         number_of = {cell: i for i, cell in enumerate(surface.cells)}
         for light in lights:
-            cells = lit_cells(surface, light, tree, centres, points, normals)
+            cells = lit_cells(surface, light, tree, centres, points, normals, solid=solid)
             if not cells or not region_loops(verts, cells):
                 continue
-            rim = None if surface.smooth else cone_ellipse(camera, light, surface)
+            rim = None if surface.smooth or solid else cone_ellipse(camera, light, surface)
             if rim is not None:
                 # The cone gradient fades the light out, so the shape only needs the shadows.
                 reached = set(lit_cells(surface, light, tree, centres, points, normals, ignore_cone=True))
@@ -640,7 +726,7 @@ def plan_layers(camera, surfaces, lights, tree, verts, base_linear):
                 cells = [c for i, c in enumerate(surface.cells) if c in reached or not inside[i]]
             samples, weights, owners = sample_region(verts, cells)
             cell_numbers = np.array([number_of[c] for c in cells])[owners]
-            if soft_spot(light) and not surface.smooth and region_area(verts, cells) >= SMALL_AREA:
+            if soft_spot(light) and not surface.smooth and not solid and region_area(verts, cells) >= SMALL_AREA:
                 extra = rim_samples(camera, light, surface, region_loops(verts, cells))
                 if len(extra):
                     # Each takes the shadows of the nearest ordinary sample.
@@ -657,7 +743,7 @@ def plan_layers(camera, surfaces, lights, tree, verts, base_linear):
                 below += np.outer(brightness(other, shading, world) * seen, other.color)
             plain = falloff(light, shading, world)
             shape = cone(light, world)
-            mask = shape if soft_spot(light) else None
+            mask = shape if soft_spot(light) and not solid else None
             # On a curve the cone needs its own layer only if its edge crosses the surface.
             if surface.smooth and mask is not None and not (mask.min() < 0.05 and mask.max() > 0.95):
                 mask = None
@@ -696,6 +782,22 @@ def fit_shape(surface, samples, values, weights, guesses, rim=None, quick=False,
 def screen_layer(under, over):
     """The colour that, screen blended onto `under`, gives `over`."""
     return np.clip((over - under) / np.maximum(1 - under, 1 / 255), 0, 1)
+
+
+def draw_solid(number, layer, under, full, verts):
+    """One flat colour for a light on a surface: the average of what it adds."""
+    weights = layer.weights[:, None]
+    # Screen blending adds less over bright paint; allowing for that makes the
+    # blended shape average out to the same as the render.
+    added = (weights * np.clip(full - under, 0, None)).sum(axis=0)
+    room = (weights * np.maximum(1 - under, 1 / 255)).sum(axis=0)
+    colour = np.clip(added / room, 0, 1)
+    if colour @ LUMINANCE < 1 / 512:
+        return None
+    fill = hex_color(colour)
+    return '<path id="BL-Lit-%s" fill="%s" fill-rule="evenodd" d="%s"%s/>' % (
+        svg_id(layer.light.name, layer.surface.object_name, number), fill,
+        path_data(region_loops(verts, layer.cells)), seam_stroke(layer.surface, fill))
 
 
 def draw_layer(number, layer, under, full, coned, camera, verts, defs):
@@ -848,7 +950,7 @@ def direct_linear(surface, lights, tree, points, normals, base):
     return base + surface.material.albedo * total
 
 
-def bounce_layers(scene, camera, visible, view, entries, lights, tree, verts, base_linear):
+def bounce_layers(scene, camera, visible, view, entries, lights, tree, verts, base_linear, solid=False):
     """(defs, svg lines) that add bounced light on top of the direct layers."""
     image = bounce.render(scene, min(bounce.RENDER_WIDTH, camera.width))
     height, width = image.shape[:2]
@@ -890,6 +992,17 @@ def bounce_layers(scene, camera, visible, view, entries, lights, tree, verts, ba
         if len(samples) > bounce.MAX_PIXELS:
             keep = rng.choice(len(samples), bounce.MAX_PIXELS, replace=False)
             samples, below, wanted = samples[keep], below[keep], wanted[keep]
+
+        if solid:
+            # One flat colour: the average light this surface is still missing.
+            added = np.clip((wanted - below).sum(axis=0), 0, None)
+            colour = np.clip(added / np.maximum(1 - below, 1 / 255).sum(axis=0), 0, 1)
+            if colour @ LUMINANCE >= 1 / 255:
+                fill = hex_color(colour)
+                outline = loops if surface.faceted or surface.smooth else [geometry.grow(l, 0.5) for l in loops]
+                groups["Bounced"].append('<path id="BL-Bounce-%s" fill="%s" fill-rule="evenodd" d="%s"%s/>' % (
+                    svg_id(surface.object_name, number, 0), fill, path_data(outline), seam_stroke(surface, fill)))
+            continue
 
         # Screen blending can only add light, so this is what is missing.
         missing = np.clip((wanted - below) / np.maximum(1 - below, 0.06), 0, 1)
@@ -958,13 +1071,14 @@ def bounce_layers(scene, camera, visible, view, entries, lights, tree, verts, ba
     return defs, lines
 
 
-def output_paths(path, lighting):
-    """(file, with bounced light) for each SVG the chosen lighting writes."""
+def output_paths(path, lighting, solid=False):
+    """(file, with bounced light) for each SVG the chosen lighting and fill write."""
     stem, extension = os.path.splitext(path)
     if extension.lower() != ".svg":
         stem = path + "camera_view" if path.endswith(("/", os.sep)) else path
         extension = ".svg"
-    both = [(stem + extension, False), (stem + "_bounced.svg", True)]
+    tail = ("_solid" if solid else "") + extension
+    both = [(stem + tail, False), (stem + "_bounced" + tail, True)]
     return {"DIRECT": both[:1], "BOUNCED": both[1:], "BOTH": both}[lighting]
 
 
@@ -978,7 +1092,7 @@ def write(path, text):
     os.replace(temporary, path)
 
 
-def export(context, path, include_reference=False, lighting="DIRECT"):
+def export(context, path, include_reference=False, lighting="DIRECT", solid=False):
     """Write the SVG or SVGs. Returns a list of warnings."""
     scene = context.scene
     depsgraph = context.evaluated_depsgraph_get()
@@ -1021,7 +1135,11 @@ def export(context, path, include_reference=False, lighting="DIRECT"):
     casters = [f for f in faces if f.casts]
     planes = receiving_planes(camera, surfaces, verts)
     for light in lights:
-        segments += cone_segments(camera, planes, light)
+        if solid:
+            angle = math.acos(solid_cone_cos(light)) if light.kind == "SPOT" else None
+            segments += cone_segments(camera, planes, light, angle) + edge_segments(camera, surfaces, light)
+        else:
+            segments += cone_segments(camera, planes, light)
         if light.shadows:
             segments += shadow_segments(camera, planes, silhouette_edges(casters, light), light)
     if len(segments) > len(base_segments):
@@ -1045,7 +1163,7 @@ def export(context, path, include_reference=False, lighting="DIRECT"):
 
     # Broad lights go underneath, shaped ones on top.
     lights.sort(key=lambda l: ({"SUN": 0, "POINT": 1, "SPOT": 2}[l.kind], l.name))
-    layers, batch = plan_layers(camera, visible, lights, tree, verts, base_linear)
+    layers, batch = plan_layers(camera, visible, lights, tree, verts, base_linear, solid)
 
     # Everything goes through the view transform in one go.
     fixed = [ambient] + [base_linear(surface) for surface in visible]
@@ -1059,11 +1177,14 @@ def export(context, path, include_reference=False, lighting="DIRECT"):
         count = len(layer.samples)
         under, full, coned = (display[cursor + k * count:cursor + (k + 1) * count] for k in range(3))
         cursor += 3 * count
-        element = draw_layer(number, layer, under, full, coned, camera, verts, defs)
+        if solid:
+            element = draw_solid(number, layer, under, full, verts)
+        else:
+            element = draw_layer(number, layer, under, full, coned, camera, verts, defs)
         if element:
             light_paths[layer.light.name].append(element)
 
-    outputs = output_paths(path, lighting)
+    outputs = output_paths(path, lighting, solid)
     bounce_defs, bounce_lines = [], []
     if any(bounced for _, bounced in outputs):
         eevee = scene.render.engine.startswith("BLENDER_EEVEE")
@@ -1072,7 +1193,7 @@ def export(context, path, include_reference=False, lighting="DIRECT"):
                          "Turn it on in Render properties and export again")
         try:
             bounce_defs, bounce_lines = bounce_layers(
-                scene, camera, visible, view, entries, lights, tree, verts, base_linear)
+                scene, camera, visible, view, entries, lights, tree, verts, base_linear, solid)
         except RuntimeError as error:
             raise ExportError("Could not render the bounced light: %s" % error) from None
 

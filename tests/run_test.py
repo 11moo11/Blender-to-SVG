@@ -24,6 +24,8 @@ LIMITS = {"stage": 3.5, "monkey": 3.5, "smooth": 5.0}
 # A bright white room in Cycles is the hardest case for bounced light: only a few
 # gradients stand in for reflections off every wall.
 BOUNCED_LIMITS = dict(LIMITS, smooth=8.5)
+# Solid fills cannot match pixel for pixel, but the picture's average colour must.
+SOLID_LIMIT = 4.0
 BUILDERS = {"stage": lambda: make_scene.build(transform), "monkey": make_scene.build_monkey,
             "smooth": make_scene.build_smooth}
 
@@ -52,6 +54,21 @@ def compare(name, svg, scene, limit):
     sheet.paste(Image.open(render), (0, 0))
     sheet.paste(Image.open(raster), (a.shape[1] + 16, 0))
     sheet.save(os.path.join(out, name + "_side_by_side.png"))
+
+
+def compare_solid(name, svg, scene):
+    """Solid fills must hold no gradients and keep the render's average colour."""
+    render, raster = os.path.join(out, name + "_render.png"), os.path.join(out, name + "_svg.png")
+    scene.render.filepath = render
+    bpy.ops.render.render(write_still=True)
+    subprocess.run(["node", os.path.join(ROOT, "tests", "rasterize.js"), svg, raster], check=True)
+    a = np.array(Image.open(render).convert("RGB"), float).mean(axis=(0, 1))
+    b = np.array(Image.open(raster).convert("RGB"), float).mean(axis=(0, 1))
+    gradients = open(svg).read().count("url(#")
+    print("%s: %d KB, %d gradients, average colour off by %.2f (limit %.1f)" % (
+        name, os.path.getsize(svg) // 1024, gradients, np.abs(a - b).max(), SOLID_LIMIT))
+    if gradients or np.abs(a - b).max() > SOLID_LIMIT:
+        failed.append(name)
 
 
 for name, limit in LIMITS.items():
@@ -87,6 +104,14 @@ for name, limit in LIMITS.items():
     scene.cycles.samples = 256
     scene.cycles.use_denoising = True
     compare(name + "_bounced", os.path.join(out, name + "_bounced.svg"), scene, BOUNCED_LIMITS[name])
+
+    scene.svg_light_export.fill = "SOLID"
+    scene.cycles.samples = 64
+    scene.cycles.use_denoising = False
+    assert bpy.ops.svgle.export() == {"FINISHED"}
+    compare_solid(name + "_bounced_solid", os.path.join(out, name + "_bounced_solid.svg"), scene)
+    scene.cycles.max_bounces = 0
+    compare_solid(name + "_solid", os.path.join(out, name + "_solid.svg"), scene)
 
 print("FAILED: " + ", ".join(failed) if failed else "all scenes within limits")
 
