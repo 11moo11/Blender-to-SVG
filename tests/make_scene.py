@@ -121,7 +121,7 @@ def build_monkey():
     bpy.ops.object.join()
     scene.camera.location = (2.5, -7, 3.5)
     aim(scene.camera, (0, 1.8, 0.7))
-    light("Spot", "SPOT", (1.0, -3, 5), (1, 1, 1), 4000, target=(0.6, 2.2, 0.3),
+    light("Spot", "SPOT", (1.0, -3, 5), (1, 1, 1), 1800, target=(0.6, 2.2, 0.3),
           spot_size=math.radians(35), spot_blend=0.15)
     scene.world.node_tree.nodes["Background"].inputs["Color"].default_value = (0.05, 0.05, 0.05, 1)
     scene.render.resolution_x, scene.render.resolution_y = 1920, 1080

@@ -1,10 +1,10 @@
 //DESCRIPTION: Brings the latest Blender SVG export into this document and replaces the previous one.
-// Blender Sync v1.0
+// Blender Sync v1.1
 #target illustrator
 
 (function () {
     // ===== CONFIG =====
-    var SCRIPT = { name: "Blender Sync", version: "1.0" };
+    var SCRIPT = { name: "Blender Sync", version: "1.1" };
     var DEFAULTS = {
         svgPath: "",
         debug: false
@@ -156,7 +156,7 @@
     }
 
     // ===== CORE LOGIC =====
-    var LAYER_NAME = "Blender", GROUP_NAME = "BL-Sync";
+    var LAYER_NAME = "Blender", BOUNCED_NAME = "Blender Bounced", GROUP_NAME = "BL-Sync";
     var notes = [];
 
     function startsWith(text, prefix) { return String(text).indexOf(prefix) === 0; }
@@ -198,13 +198,24 @@
         return { doc: doc, group: group };
     }
 
-    function targetLayer(doc) {
+    // Each version has its own layer, so both can live in one document.
+    function hideOtherVersion(doc, keep) {
+        var other = keep.name === LAYER_NAME ? BOUNCED_NAME : LAYER_NAME;
+        for (var i = 0; i < doc.layers.length; i++) {
+            if (doc.layers[i].name === other) {
+                doc.layers[i].visible = false;
+                LOG.data("hid=" + other);
+            }
+        }
+    }
+
+    function targetLayer(doc, name) {
         LOG.step("targetLayer");
         var i, layer = null;
-        for (i = 0; i < doc.layers.length; i++) if (doc.layers[i].name === LAYER_NAME) layer = doc.layers[i];
+        for (i = 0; i < doc.layers.length; i++) if (doc.layers[i].name === name) layer = doc.layers[i];
         if (!layer) {
             layer = doc.layers.add();
-            layer.name = LAYER_NAME;
+            layer.name = name;
             layer.zOrder(ZOrderMethod.SENDTOBACK); // your own art stays above
         }
         layer.locked = false;
@@ -276,7 +287,9 @@
                     sourceBoard[2] - sourceBoard[0], sourceBoard[1] - sourceBoard[3]);
             }
             app.activeDocument = target;
-            var layer = targetLayer(target);
+            var bounced = /_bounced\.svg$/i.test(s.svgPath);
+            var layer = targetLayer(target, bounced ? BOUNCED_NAME : LAYER_NAME);
+            hideOtherVersion(target, layer);
             var old = renameGroups(layer, GROUP_NAME, GROUP_NAME + "-old");
             var copy = source.group.duplicate(layer, ElementPlacement.PLACEATBEGINNING);
             // Line the camera frame up with the active artboard.

@@ -19,7 +19,7 @@ from PIL import Image  # noqa: E402
 import blender_svg_export  # noqa: E402
 import make_scene  # noqa: E402
 
-# The most each scene's export may differ from its render, out of 255 on average.
+# The most each export may differ from its render, out of 255 on average.
 LIMITS = {"stage": 3.5, "monkey": 3.5}
 
 out = os.path.abspath(sys.argv[1])
@@ -27,16 +27,9 @@ transform = sys.argv[2] if len(sys.argv) > 2 else "Standard"
 os.makedirs(out, exist_ok=True)
 failed = []
 
-for name, limit in LIMITS.items():
-    scene = make_scene.build(transform) if name == "stage" else make_scene.build_monkey()
-    if not hasattr(bpy.types.Scene, "svg_light_export"):
-        blender_svg_export.register()
-    svg = os.path.join(out, name + ".svg")
-    scene.svg_light_export.filepath = svg
-    start = time.time()
-    assert bpy.ops.svgle.export() == {"FINISHED"}
-    seconds = time.time() - start
 
+def compare(name, svg, scene, limit):
+    """Render the scene, draw the SVG and report how far apart they are."""
     render, raster = os.path.join(out, name + "_render.png"), os.path.join(out, name + "_svg.png")
     scene.render.filepath = render
     bpy.ops.render.render(write_still=True)
@@ -45,8 +38,8 @@ for name, limit in LIMITS.items():
     a = np.array(Image.open(render).convert("RGB"), float)
     b = np.array(Image.open(raster).convert("RGB"), float)
     difference = np.abs(a - b).max(axis=2)
-    print("%s: export %.1fs, %d KB, difference mean %.2f, 99th percentile %.1f (limit %.1f)" % (
-        name, seconds, os.path.getsize(svg) // 1024, difference.mean(), np.percentile(difference, 99), limit))
+    print("%s: %d KB, difference mean %.2f, 99th percentile %.1f (limit %.1f)" % (
+        name, os.path.getsize(svg) // 1024, difference.mean(), np.percentile(difference, 99), limit))
     if difference.mean() > limit:
         failed.append(name)
     Image.fromarray(np.clip(difference * 5, 0, 255).astype(np.uint8)).save(os.path.join(out, name + "_difference_x5.png"))
@@ -54,6 +47,31 @@ for name, limit in LIMITS.items():
     sheet.paste(Image.open(render), (0, 0))
     sheet.paste(Image.open(raster), (a.shape[1] + 16, 0))
     sheet.save(os.path.join(out, name + "_side_by_side.png"))
+
+
+for name, limit in LIMITS.items():
+    scene = make_scene.build(transform) if name == "stage" else make_scene.build_monkey()
+    if not hasattr(bpy.types.Scene, "svg_light_export"):
+        blender_svg_export.register()
+    svg = os.path.join(out, name + ".svg")
+    scene.svg_light_export.filepath = svg
+    scene.svg_light_export.lighting = "BOTH"
+    before = (scene.render.engine, scene.cycles.samples, scene.cycles.max_bounces,
+              scene.render.resolution_percentage, scene.render.filepath)
+    start = time.time()
+    assert bpy.ops.svgle.export() == {"FINISHED"}
+    print("%s: exported both in %.1fs" % (name, time.time() - start))
+    assert before == (scene.render.engine, scene.cycles.samples, scene.cycles.max_bounces,
+                      scene.render.resolution_percentage, scene.render.filepath), "render settings not restored"
+
+    compare(name, svg, scene, limit)
+
+    # The bounced version is held against a render with reflected light.
+    scene.cycles.max_bounces = 8
+    scene.cycles.diffuse_bounces = 4
+    scene.cycles.samples = 256
+    scene.cycles.use_denoising = True
+    compare(name + "_bounced", os.path.join(out, name + "_bounced.svg"), scene, limit)
 
 print("FAILED: " + ", ".join(failed) if failed else "all scenes within limits")
 

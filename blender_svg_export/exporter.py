@@ -15,7 +15,7 @@ import numpy as np
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
 
-from . import geometry, gradient
+from . import bounce, geometry, gradient
 from .scene import collect_faces, collect_lights, to_display, world_radiance
 
 MIN_REGION_AREA = 0.3  # square pixels
@@ -570,8 +570,141 @@ def radial_gradient(name, fitted, colors):
                         for o, c in zip(gradient.OFFSETS, colors))))
 
 
-def export(context, path, include_reference=False):
-    """Write the SVG. Returns a list of warnings."""
+def direct_linear(surface, lights, tree, points, base):
+    """Linear colour of a surface at 3D points from direct light alone."""
+    total = np.zeros((len(points), 3))
+    for light in lights:
+        value = brightness(light, surface.normal, points)
+        if light.shadows and tree is not None:
+            for i in np.nonzero(value > 0)[0]:
+                start = Vector(points[i]) + surface.normal * 1e-4
+                if light.kind == "SUN":
+                    hit = tree.ray_cast(start, -light.direction)
+                else:
+                    ray = light.position - start
+                    hit = tree.ray_cast(start, ray.normalized(), ray.length - 1e-3)
+                if hit[0] is not None:
+                    value[i] = 0
+        total += np.outer(value, light.color)
+    return base + surface.material.albedo * total
+
+
+def bounce_layers(scene, camera, visible, view, entries, lights, tree, verts, base_linear):
+    """(defs, svg lines) that add bounced light on top of the direct layers."""
+    image = bounce.render(scene, min(bounce.RENDER_WIDTH, camera.width))
+    height, width = image.shape[:2]
+    numbers = {id(s): i for i, s in enumerate(visible)}
+    owners = [numbers.get(id(surface), -1) for _, surface in entries]
+    positions, ids = bounce.surface_map(camera, view, owners, width, height)
+    interior = bounce.inner(ids)
+
+    # What the direct layers already show at every pixel, through the view transform.
+    linear = np.zeros((height, width, 3))
+    for number, surface in enumerate(visible):
+        mask = ids == number
+        if mask.any():
+            points, _ = camera.on_plane(positions[mask], surface.normal, surface.offset)
+            linear[mask] = direct_linear(surface, lights, tree, points, base_linear(surface))
+    under = to_display(scene, linear.reshape(-1, 3).astype(np.float32)).reshape(height, width, 3)
+    smooth = bounce.smooth_pixels(under, ids)
+
+    defs, groups = [], {"Bounced": [], "Bounced_detail": []}
+    step = camera.width / width
+    rng = np.random.default_rng(3)
+    for number, surface in enumerate(visible):
+        loops = region_loops(verts, surface.cells)
+        if not loops or not surface.material.albedo.any():
+            continue
+        mine = ids == number
+        for choice in (mine & interior & smooth, mine & interior, mine):
+            if choice.sum() >= 6:
+                break
+        rows, cols = np.nonzero(choice)
+        if len(rows):
+            samples, below, wanted = positions[rows, cols], under[rows, cols], image[rows, cols]
+        else:
+            # Smaller than a render pixel: use the nearest one.
+            centre = verts[np.array(surface.cells)].mean(axis=(0, 1))
+            col = min(width - 1, int(centre[0] / step))
+            row = min(height - 1, int(centre[1] * height / camera.height))
+            samples, below, wanted = centre[None], under[row, col][None], image[row, col][None]
+        if len(samples) > bounce.MAX_PIXELS:
+            keep = rng.choice(len(samples), bounce.MAX_PIXELS, replace=False)
+            samples, below, wanted = samples[keep], below[keep], wanted[keep]
+
+        # Screen blending can only add light, so this is what is missing.
+        missing = np.clip((wanted - below) / np.maximum(1 - below, 0.06), 0, 1)
+        if len(samples) >= 6:
+            missing = np.clip(missing, 0, np.percentile(missing, 99.5, axis=0))
+        shape = loops if surface.faceted else [geometry.grow(loop, bounce.SEAM) for loop in loops]
+        area = region_area(verts, surface.cells)
+        layer_count = bounce.LAYERS if area > bounce.BIG * camera.width * camera.height else 1
+        pools = [p for p in (cone_ellipse(camera, light, surface) for light in lights) if p]
+        # Screen blending hides changes over bright paint, so they matter less there.
+        seen = np.maximum(1 - below, 0) @ LUMINANCE
+        for pass_number in range(layer_count):
+            group = "Bounced" if pass_number == 0 else "Bounced_detail"
+            level = missing @ LUMINANCE
+            if (level * seen).max() < (1 / 255 if pass_number == 0 else bounce.FAINT):
+                break
+            weights = seen ** 2 + 0.002
+            visible_part = missing[seen > 0.04] if (seen > 0.04).any() else missing
+            flat = len(samples) < 40 or np.ptp(np.percentile(visible_part, (3, 97), axis=0), axis=0).max() <= bounce.FLAT
+            if flat:
+                if pass_number:
+                    break
+                drawn = np.tile(np.median(visible_part, axis=0), (len(samples), 1))
+                fill = hex_color(drawn[0])
+            else:
+                top = max(float(np.percentile(level[seen > 0.04] if (seen > 0.04).any() else level, 99.5)), 1e-3)
+                target = np.clip(level / top, 0, 1)
+                guesses = bounce.guesses_for(samples, weights, pools, fit_guesses(samples, target, weights))
+                quick = area < SMALL_AREA
+                bias = 4.0 if pass_number < layer_count - 1 else 1.0
+                fitted = gradient.fit(samples, target, weights, guesses, quick=quick, under=bias, smooth=bounce.SMOOTH)
+                colors = gradient.stops_for(fitted, samples, missing, weights, bias, bounce.SMOOTH)
+                offsets = gradient.offsets_at(fitted[0], samples)
+                drawn = np.column_stack([np.interp(offsets, gradient.OFFSETS, c) for c in colors.T])
+                name = svg_id("BL", "Bounce", pass_number, number)
+                defs.append(radial_gradient(name, fitted, colors))
+                fill = "url(#%s)" % name
+            groups[group].append('<path id="BL-Bounce-%s" fill="%s" fill-rule="evenodd" d="%s"%s/>' % (
+                svg_id(surface.object_name, number, pass_number), fill, path_data(shape),
+                seam_stroke(surface, fill)))
+            # What this gradient did not supply goes to a second one.
+            missing = np.clip((missing - drawn) / np.maximum(1 - drawn, 0.06), 0, 1)
+
+    lines = []
+    for group, paths in groups.items():
+        if paths:
+            lines.append('<g id="BL-Light-%s" style="mix-blend-mode:screen">' % group)
+            lines.extend(paths)
+            lines.append("</g>")
+    return defs, lines
+
+
+def output_paths(path, lighting):
+    """(file, with bounced light) for each SVG the chosen lighting writes."""
+    stem, extension = os.path.splitext(path)
+    if extension.lower() != ".svg":
+        stem = path + "camera_view" if path.endswith(("/", os.sep)) else path
+        extension = ".svg"
+    both = [(stem + extension, False), (stem + "_bounced.svg", True)]
+    return {"DIRECT": both[:1], "BOUNCED": both[1:], "BOTH": both}[lighting]
+
+
+def write(path, text):
+    folder = os.path.dirname(path)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
+    temporary = path + ".tmp"
+    with open(temporary, "w", encoding="utf-8") as handle:
+        handle.write(text)
+    os.replace(temporary, path)
+
+
+def export(context, path, include_reference=False, lighting="DIRECT"):
+    """Write the SVG or SVGs. Returns a list of warnings."""
     scene = context.scene
     depsgraph = context.evaluated_depsgraph_get()
     warnings = set()
@@ -653,37 +786,43 @@ def export(context, path, include_reference=False):
         if element:
             light_paths[layer.light.name].append(element)
 
+    outputs = output_paths(path, lighting)
+    bounce_defs, bounce_lines = [], []
+    if any(bounced for _, bounced in outputs):
+        try:
+            bounce_defs, bounce_lines = bounce_layers(
+                scene, camera, visible, view, entries, lights, tree, verts, base_linear)
+        except RuntimeError as error:
+            raise ExportError("Could not render the bounced light: %s" % error) from None
+
     w, h = camera.width, camera.height
-    out = ['<?xml version="1.0" encoding="UTF-8"?>',
-           '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" '
-           'version="1.1" width="%d" height="%d" viewBox="0 0 %d %d">' % (w, h, w, h),
-           "<defs>%s</defs>" % "\n".join(defs)]
     fill = "none" if scene.render.film_transparent else hex_color(background)
-    out.append('<g id="BL-Shapes">')
-    out.append('<rect id="BL-Frame" x="0" y="0" width="%d" height="%d" fill="%s"/>' % (w, h, fill))
+    body = ['<g id="BL-Shapes">',
+            '<rect id="BL-Frame" x="0" y="0" width="%d" height="%d" fill="%s"/>' % (w, h, fill)]
     for number, surface in enumerate(visible):
         loops = region_loops(verts, surface.cells)
         if loops:
             fill = hex_color(base_colors[id(surface)])
-            out.append('<path id="%s" fill="%s" fill-rule="evenodd" d="%s"%s/>' % (
+            body.append('<path id="%s" fill="%s" fill-rule="evenodd" d="%s"%s/>' % (
                 svg_id("BL", "Shape", surface.object_name, number), fill, path_data(loops),
                 seam_stroke(surface, fill)))
-    out.append("</g>")
+    body.append("</g>")
     for light in lights:
         if light_paths[light.name]:
-            out.append('<g id="%s" style="mix-blend-mode:screen">' % escape(svg_id("BL", "Light", light.name)))
-            out.extend(light_paths[light.name])
-            out.append("</g>")
+            body.append('<g id="%s" style="mix-blend-mode:screen">' % escape(svg_id("BL", "Light", light.name)))
+            body.extend(light_paths[light.name])
+            body.append("</g>")
+    reference = []
     if include_reference:
-        out.append('<g id="BL-Reference" display="none"><image x="0" y="0" width="%d" height="%d" '
-                   'xlink:href="data:image/png;base64,%s"/></g>' % (w, h, reference_image(scene)))
-    out.append("</svg>")
+        reference.append('<g id="BL-Reference" display="none"><image x="0" y="0" width="%d" height="%d" '
+                         'xlink:href="data:image/png;base64,%s"/></g>' % (w, h, reference_image(scene)))
 
-    folder = os.path.dirname(path)
-    if folder:
-        os.makedirs(folder, exist_ok=True)
-    temporary = path + ".tmp"
-    with open(temporary, "w", encoding="utf-8") as handle:
-        handle.write("\n".join(out))
-    os.replace(temporary, path)
+    for target, bounced in outputs:
+        out = ['<?xml version="1.0" encoding="UTF-8"?>',
+               '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" '
+               'version="1.1" width="%d" height="%d" viewBox="0 0 %d %d">' % (w, h, w, h),
+               "<defs>%s</defs>" % "\n".join(defs + (bounce_defs if bounced else []))]
+        out += body + (bounce_lines if bounced else []) + reference
+        out.append("</svg>")
+        write(target, "\n".join(out))
     return sorted(warnings)

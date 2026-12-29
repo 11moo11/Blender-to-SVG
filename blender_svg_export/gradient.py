@@ -41,9 +41,11 @@ def _smoothing():
 
 
 SMOOTHING = _smoothing()
+_STEPS = np.array(((1.0, -1.0, 0.0), (0.0, 1.0, -1.0)))
+FLAT_END = _STEPS.T @ _STEPS * 2e-3
 
 
-def solve_stops(t, values, weights, dark_rim=False):
+def solve_stops(t, values, weights, dark_rim=False, smooth=1.0):
     """Weighted least squares for the stop values, lightly smoothed."""
     count = len(OFFSETS)
     low = np.clip(np.searchsorted(OFFSETS, t, side="right") - 1, 0, count - 2)
@@ -53,7 +55,10 @@ def solve_stops(t, values, weights, dark_rim=False):
     diagonal = (np.bincount(low, weights * rest * rest, count)
                 + np.bincount(low + 1, weights * high * high, count))
     beside = np.bincount(low, weights * rest * high, count - 1)
-    matrix = SMOOTHING.copy()
+    matrix = SMOOTHING * smooth
+    if smooth > 1:
+        # Level off at the rim, so no arc shows where the gradient stops.
+        matrix[-3:, -3:] += FLAT_END
     index = np.arange(count)
     matrix[index, index] += diagonal
     matrix[index[:-1], index[1:]] += beside
@@ -119,10 +124,11 @@ def _start(cx, cy, a, b, angle, focus):
     return np.array([cx, cy, np.log(a), np.log(b), angle, u, v])
 
 
-def fit(samples, values, weights, guesses, rim=None, quick=False):
+def fit(samples, values, weights, guesses, rim=None, quick=False, under=1.0, smooth=1.0):
     """samples (N,2) pixels, values 0..1, guesses: [(cx, cy, a, b, angle, focus_xy)].
 
     `rim` is the ellipse where the light ends (a soft spotlight), if known.
+    `under` above 1 makes overshooting that many times worse than falling short.
 
     Returns (params, dark) for `stops_for` and `describe`.
     """
@@ -131,7 +137,12 @@ def fit(samples, values, weights, guesses, rim=None, quick=False):
     def score(params):
         if abs(params[2]) > 14 or abs(params[3]) > 14:
             return 1e9
-        return solve_stops(offsets_at(params, samples), values, weights, dark)[1]
+        t = offsets_at(params, samples)
+        stops, error = solve_stops(t, values, weights, dark, smooth)
+        if under == 1.0:
+            return error
+        over = np.interp(t, OFFSETS, stops) > values
+        return solve_stops(t, values, np.where(over, weights * under, weights), dark, smooth)[1]
 
     dark = False
 
@@ -171,12 +182,19 @@ def fit(samples, values, weights, guesses, rim=None, quick=False):
     return best, best_dark
 
 
-def stops_for(fitted, samples, channels, weights):
+def stops_for(fitted, samples, channels, weights, under=1.0, smooth=1.0):
     """Stop colours (stops, channels) that best match (N, channels) on a fitted shape."""
     params, dark = fitted
     t = offsets_at(params, samples)
     weights = weights / weights.sum()
-    return np.column_stack([solve_stops(t, channel, weights, dark)[0] for channel in channels.T])
+    columns = []
+    for channel in channels.T:
+        stops = solve_stops(t, channel, weights, dark, smooth)[0]
+        if under != 1.0:
+            over = np.interp(t, OFFSETS, stops) > channel
+            stops = solve_stops(t, channel, np.where(over, weights * under, weights), dark, smooth)[0]
+        columns.append(stops)
+    return np.column_stack(columns)
 
 
 def describe(fitted):
