@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "svg_light_export"
-version = "0.2.1"
+version = "0.2.2"
 name = "SVG Light Export"
 tagline = "Camera view to layered SVG with gradient lighting"
 maintainer = "Blender-to-SVG"

@@ -36,7 +36,7 @@ def repository_zip(changes=None, drop=()):
 class GitHub(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         expected = "/repos/%s/zipball/%s" % (updater.REPOSITORY, updater.BRANCH)
-        if self.headers["Authorization"] != "Bearer good":
+        if self.headers["Authorization"] not in (None, "Bearer good"):
             self.send_error(401)
         elif self.path != expected:
             self.send_error(404)
@@ -65,6 +65,7 @@ os.environ["no_proxy"] = "127.0.0.1"
 
 files, script = updater.read_release(updater.download("good", updater.BRANCH))
 assert updater.REQUIRED <= set(files) and script
+assert updater.download("", updater.BRANCH)  # a public repository needs no token
 fails(lambda: updater.download("bad", updater.BRANCH), "token")
 fails(lambda: updater.download("good", "no-such-branch"), "branch")
 fails(lambda: updater.read_release(b"not a zip"), "damaged")

@@ -17,24 +17,15 @@ under `C:\Program Files\Adobe\Adobe Illustrator …`).
 
 ## Updates
 
-This repository is private, so the add-on needs a GitHub token once.
-
-1. On GitHub: Settings › Developer settings › Personal access tokens ›
-   Fine-grained tokens › Generate new token. Choose **Only select repositories**
-   › `Blender-to-SVG`, and under repository permissions set **Contents** to
-   **Read-only**.
-2. In Blender: Preferences › System › Network › **Allow Online Access**.
-3. Preferences › Add-ons › SVG Light Export: paste the token.
+In Blender, turn on Preferences › System › Network › **Allow Online Access**.
 
 Then **Update from GitHub** (in the SVG Export tab or the add-on preferences)
 downloads the latest version; restart Blender to finish. Blender also checks at
 startup and shows "An update is available" in the tab. The newest
 `Blender_Sync.jsx` is saved next to your exported SVG.
 
-The token is stored unencrypted in Blender's preferences, which is why it should
-be read-only and limited to this repository. Updates come from `main`, or
-whichever branch is named in the preferences, so a change reaches Blender once
-it is on that branch.
+Updates come from `main`, or whichever branch is named in the preferences. A
+token is only needed if the repository is made private again.
 
 ## Use
 

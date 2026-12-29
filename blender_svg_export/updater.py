@@ -40,8 +40,10 @@ def download(token, branch):
         if error.code == 401:
             raise UpdateError("GitHub rejected the token. It may have expired") from None
         if error.code == 404:
-            raise UpdateError("GitHub found nothing: check the branch name, and that the token "
-                              "can read this repository") from None
+            raise UpdateError("GitHub found nothing: check the branch name. A private repository "
+                              "also needs a token") from None
+        if error.code in (403, 429):
+            raise UpdateError("GitHub is limiting requests; try again in an hour") from None
         raise UpdateError("GitHub answered with error %d" % error.code) from None
     except (urllib.error.URLError, OSError) as error:
         raise UpdateError("Could not reach GitHub: %s" % getattr(error, "reason", error)) from None
@@ -102,8 +104,8 @@ class SVGLE_Preferences(bpy.types.AddonPreferences):
     bl_idname = __package__
 
     token: bpy.props.StringProperty(
-        name="GitHub token", subtype="PASSWORD",
-        description="Fine-grained token with read-only Contents access to the repository")
+        name="GitHub token (optional)", subtype="PASSWORD",
+        description="Leave empty: only needed if the repository is made private")
     branch: bpy.props.StringProperty(name="Branch", default=BRANCH)
     check_on_start: bpy.props.BoolProperty(
         name="Check for updates when Blender starts", default=True)
@@ -126,8 +128,8 @@ class SVGLE_OT_update(bpy.types.Operator):
             self.report({"ERROR"}, "Turn on Preferences > System > Network > Allow Online Access")
             return {"CANCELLED"}
         prefs = preferences()
-        if prefs is None or not prefs.token.strip():
-            self.report({"ERROR"}, "Add your GitHub token in the add-on's preferences first")
+        if prefs is None:
+            self.report({"ERROR"}, "Enable the add-on in Preferences first")
             return {"CANCELLED"}
         try:
             files, script = read_release(download(prefs.token.strip(), prefs.branch.strip()))
@@ -173,7 +175,7 @@ def _check(token, branch):
 
 def _start_check():
     prefs = preferences()
-    if prefs and prefs.check_on_start and prefs.token.strip() and bpy.app.online_access:
+    if prefs and prefs.check_on_start and bpy.app.online_access:
         threading.Thread(target=_check, args=(prefs.token.strip(), prefs.branch.strip()), daemon=True).start()
     return None
 
