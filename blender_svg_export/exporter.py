@@ -312,7 +312,7 @@ def sample_region(verts, triangles):
     per_sample = max(total / MAX_SAMPLES, 12.0)
     points, weights, owners = [], [], []
     for number, (tri, area) in enumerate(zip(corners, areas)):
-        if area <= 1e-6:
+        if area <= min(1e-6, total * 1e-6):
             continue
         side = max(1, min(30, int(math.ceil(math.sqrt(area / per_sample)))))
         cells = []
@@ -364,10 +364,16 @@ def path_data(loops):
     return "".join(out)
 
 
-def region_loops(verts, triangles):
+def region_area(verts, triangles):
+    if not triangles:
+        return 0.0
     corners = verts[np.array(triangles)]
     ab, ac = corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]
-    if 0.5 * np.abs(ab[:, 0] * ac[:, 1] - ab[:, 1] * ac[:, 0]).sum() < MIN_REGION_AREA:
+    return float(0.5 * np.abs(ab[:, 0] * ac[:, 1] - ab[:, 1] * ac[:, 0]).sum())
+
+
+def region_loops(verts, triangles):
+    if region_area(verts, triangles) < MIN_REGION_AREA:
         return []
     return geometry.outline(verts, triangles)
 
@@ -554,7 +560,8 @@ def export(context, path, include_reference=False):
             segments += shadow_segments(camera, surfaces, silhouette_edges(casters, light), light)
     if len(segments) > len(base_segments):
         verts = visible_cells(segments)
-    visible = [s for s in surfaces if s.cells]
+    # Slivers too thin to see would have nothing to sample.
+    visible = [s for s in surfaces if region_area(verts, s.cells) >= MIN_REGION_AREA]
 
     tree = None
     if casters:

@@ -2,7 +2,7 @@
 
 bl_info = {
     "name": "SVG Light Export",
-    "version": (0, 1, 0),
+    "version": (0, 2, 0),
     "blender": (4, 2, 0),
     "location": "View3D > Sidebar > SVG Export",
     "description": "Camera view to layered SVG with gradient lighting",
@@ -13,7 +13,7 @@ import time
 
 import bpy
 
-from . import exporter
+from . import exporter, updater
 
 
 class SVGLE_Settings(bpy.types.PropertyGroup):
@@ -59,6 +59,10 @@ class SVGLE_PT_panel(bpy.types.Panel):
         self.layout.prop(settings, "filepath")
         self.layout.prop(settings, "include_reference")
         self.layout.operator(SVGLE_OT_export.bl_idname, icon="EXPORT")
+        self.layout.separator()
+        if updater.update_available:
+            self.layout.label(text="An update is available", icon="INFO")
+        self.layout.operator(updater.SVGLE_OT_update.bl_idname, icon="FILE_REFRESH")
 
 
 CLASSES = (SVGLE_Settings, SVGLE_OT_export, SVGLE_PT_panel)
@@ -68,9 +72,11 @@ def register():
     for cls in CLASSES:
         bpy.utils.register_class(cls)
     bpy.types.Scene.svg_light_export = bpy.props.PointerProperty(type=SVGLE_Settings)
+    updater.register()
 
 
 def unregister():
+    updater.unregister()
     del bpy.types.Scene.svg_light_export
     for cls in reversed(CLASSES):
         bpy.utils.unregister_class(cls)
