@@ -10,6 +10,7 @@ import numpy as np
 from mathutils import Vector
 
 MESHABLE = {"MESH", "CURVE", "FONT", "SURFACE", "META"}
+CURVED = 0.99996  # a corner normal half a degree off its face means smooth shading
 
 
 @dataclass
@@ -29,6 +30,7 @@ class Face:
     edge_keys: list  # the mesh vertices joining each point to the next
     draws: bool
     casts: bool
+    normals: list = None  # one per point, only where Blender shades the face as curved
 
 
 @dataclass
@@ -137,7 +139,9 @@ def collect_faces(depsgraph, warnings):
         mesh.calc_loop_triangles()
         triangles = {}
         for triangle in mesh.loop_triangles:
-            triangles.setdefault(triangle.polygon_index, []).append(list(triangle.vertices))
+            triangles.setdefault(triangle.polygon_index, []).append((list(triangle.vertices), list(triangle.loops)))
+        turn = matrix.to_3x3().inverted_safe().transposed()
+        corner_normals = mesh.corner_normals
         for polygon in mesh.polygons:
             corners = list(polygon.vertices)
             index = polygon.material_index
@@ -145,15 +149,25 @@ def collect_faces(depsgraph, warnings):
             key = mat.name_full if mat else ""
             if key not in materials:
                 materials[key] = material_info(mat.original if mat else None, warnings)
-            # A bent face is not one plane: use the triangles Blender renders.
-            pieces = [corners] if _is_flat([coords[i] for i in corners]) else triangles.get(polygon.index, [])
-            for piece in pieces:
+            # Smooth, sharp and custom normals all show up in the corner normals.
+            curved = any(corner_normals[i].vector.dot(polygon.normal) < CURVED for i in polygon.loop_indices)
+            # A bent or curved face is not one plane: use the triangles Blender renders.
+            if not curved and _is_flat([coords[i] for i in corners]):
+                pieces = [(corners, None)]
+            else:
+                pieces = triangles.get(polygon.index, [])
+            for piece, loops in pieces:
                 points = [coords[i] for i in piece]
                 normal = _newell_normal(points)
                 if normal is None:
                     continue
+                normals = None
+                if curved:
+                    normals = [(turn @ corner_normals[i].vector).normalized() for i in loops]
+                    if sum(normals, Vector()).dot(normal) < 0:  # mirrored object
+                        normals = [-n for n in normals]
                 keys = [frozenset((a, b)) for a, b in zip(piece, piece[1:] + piece[:1])]
-                faces.append(Face(obj.name, owner, materials[key], points, normal, keys, draws, casts))
+                faces.append(Face(obj.name, owner, materials[key], points, normal, keys, draws, casts, normals))
         obj.to_mesh_clear()
     return faces
 

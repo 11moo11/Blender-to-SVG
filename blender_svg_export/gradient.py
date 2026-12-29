@@ -10,6 +10,10 @@ OFFSETS = 1.0 - (1.0 - np.linspace(0.0, 1.0, 25)) ** 1.4
 
 def offsets_at(params, samples):
     """Gradient offset (0..1) that SVG gives each sample point."""
+    if isinstance(params[0], str):  # ("linear", x1, y1, x2, y2)
+        start, end = np.array(params[1:3]), np.array(params[3:5])
+        along = end - start
+        return np.clip((samples - start) @ along / (along @ along), 0.0, 1.0)
     cx, cy, log_a, log_b, angle, u, v = params
     cos, sin = np.cos(angle), np.sin(angle)
     x, y = samples[:, 0] - cx, samples[:, 1] - cy
@@ -129,7 +133,7 @@ def _start(cx, cy, a, b, angle, focus):
     return np.array([cx, cy, np.log(a), np.log(b), angle, u, v])
 
 
-def fit(samples, values, weights, guesses, rim=None, quick=False, under=1.0, smooth=1.0):
+def fit(samples, values, weights, guesses, rim=None, quick=False, under=1.0, smooth=1.0, local=False):
     """samples (N,2) pixels, values 0..1, guesses: [(cx, cy, a, b, angle, focus_xy)].
 
     `rim` is the ellipse where the light ends (a soft spotlight), if known.
@@ -149,7 +153,7 @@ def fit(samples, values, weights, guesses, rim=None, quick=False, under=1.0, smo
         over = np.interp(t, OFFSETS, stops) > values
         return solve_stops(t, values, np.where(over, weights * under, weights), dark, smooth)[1]
 
-    dark = False
+    dark = local  # a local patch of light fades to nothing at its rim
 
     starts = []
     for cx, cy, a, b, angle, focus in guesses:
@@ -171,7 +175,7 @@ def fit(samples, values, weights, guesses, rim=None, quick=False, under=1.0, smo
         params, value = refine(start)
         if value < best_score:
             best, best_score = params, value
-    best_dark = False
+    best_dark = local
 
     if rim is not None:
         dark = True
@@ -185,6 +189,45 @@ def fit(samples, values, weights, guesses, rim=None, quick=False, under=1.0, smo
             best, best_score, best_dark = exact, value, True
 
     return best, best_dark
+
+
+def fit_linear(samples, values, weights, under=1.0, smooth=1.0):
+    """Best linear gradient: ((("linear", x1, y1, x2, y2), False), error)."""
+    weights = weights / weights.sum()
+    centre = (samples * weights[:, None]).sum(axis=0)
+
+    def attempt(angle):
+        axis = np.array((np.cos(angle), np.sin(angle)))
+        along = (samples - centre) @ axis
+        low, high = along.min(), max(along.max(), along.min() + 1.0)
+        start, end = centre + axis * low, centre + axis * high
+        params = ("linear", start[0], start[1], end[0], end[1])
+        t = offsets_at(params, samples)
+        stops, error = solve_stops(t, values, weights, False, smooth)
+        if under != 1.0:
+            over = np.interp(t, OFFSETS, stops) > values
+            error = solve_stops(t, values, np.where(over, weights * under, weights), False, smooth)[1]
+        return error, params
+
+    step = np.pi / 24
+    best = min((attempt(i * step) for i in range(24)), key=lambda r: r[0])
+    for _ in range(3):
+        step /= 3
+        angle = np.arctan2(best[1][4] - best[1][2], best[1][3] - best[1][1])
+        best = min([best, attempt(angle - step), attempt(angle + step)], key=lambda r: r[0])
+    return (best[1], False), best[0]
+
+
+def error_of(fitted, samples, values, weights, under=1.0, smooth=1.0):
+    """The error `fit_linear` reports, for any fitted shape."""
+    params, dark = fitted
+    weights = weights / weights.sum()
+    t = offsets_at(params, samples)
+    stops, error = solve_stops(t, values, weights, dark, smooth)
+    if under != 1.0:
+        over = np.interp(t, OFFSETS, stops) > values
+        error = solve_stops(t, values, np.where(over, weights * under, weights), dark, smooth)[1]
+    return error
 
 
 def stops_for(fitted, samples, channels, weights, under=1.0, smooth=1.0):

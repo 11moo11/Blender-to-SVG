@@ -1,10 +1,10 @@
 //DESCRIPTION: Brings the latest Blender SVG export into this document and replaces the previous one.
-// Blender Sync v1.1
+// Blender Sync v1.2
 #target illustrator
 
 (function () {
     // ===== CONFIG =====
-    var SCRIPT = { name: "Blender Sync", version: "1.1" };
+    var SCRIPT = { name: "Blender Sync", version: "1.2" };
     var DEFAULTS = {
         svgPath: "",
         debug: false
@@ -260,7 +260,7 @@
     function styleItems(item, depth) {
         var name = String(item.name);
         if (depth < 4) LOG.data("item depth=" + depth + " type=" + item.typename + " name=" + name);
-        if (startsWith(name, "BL-Light")) { item.blendingMode = BlendModes.SCREEN; counts.screen++; }
+        if (startsWith(name, "BL-Light") || startsWith(name, "BL-Detail")) { item.blendingMode = BlendModes.SCREEN; counts.screen++; }
         else if (startsWith(name, "BL-Mask")) { item.blendingMode = BlendModes.MULTIPLY; counts.multiply++; }
         else if (startsWith(name, "BL-Spot")) { try { item.isIsolated = true; } catch (e) { LOG.warn("isolate failed " + name); } }
         else if (startsWith(name, "BL-Reference")) { item.hidden = true; }

@@ -126,3 +126,37 @@ def build_monkey():
     scene.world.node_tree.nodes["Background"].inputs["Color"].default_value = (0.05, 0.05, 0.05, 1)
     scene.render.resolution_x, scene.render.resolution_y = 1920, 1080
     return scene
+
+
+def build_smooth():
+    """Smooth-shaded shapes, which must come out as smooth gradients, not facets."""
+    scene = build()
+    for obj in list(scene.collection.all_objects):
+        if obj.type != "CAMERA":
+            bpy.data.objects.remove(obj)
+    plain = material("plain", (0.75, 0.75, 0.72))
+    red = material("red", (0.7, 0.12, 0.08))
+    shape("floor", [(-12, -12, 0), (12, -12, 0), (12, 3, 0), (-12, 3, 0)], plain)
+    shape("wall", [(-12, 3, 0), (12, 3, 0), (12, 3, 14), (-12, 3, 14)], plain)
+
+    def finish(mat):
+        bpy.context.object.data.materials.append(mat)
+        for polygon in bpy.context.object.data.polygons:
+            polygon.use_smooth = True
+
+    bpy.ops.mesh.primitive_uv_sphere_add(radius=1.0, location=(-2.0, 0.8, 1.0))
+    finish(red)
+    bpy.ops.mesh.primitive_cube_add(size=1, location=(0.4, 0.4, 1.3))
+    modifier = bpy.context.object.modifiers.new("round", "SUBSURF")
+    modifier.levels = modifier.render_levels = 2
+    bpy.context.object.scale = (0.9, 0.9, 3.2)
+    finish(plain)
+    scene.camera.location = (0.2, -9, 3.2)
+    aim(scene.camera, (0.0, 1.2, 1.4))
+    scene.camera.data.lens = 55
+    light("Spot", "SPOT", (-3.6, -3.2, 3.6), (1.0, 0.95, 0.4), 3500, target=(0.8, 2.0, 1.0),
+          spot_size=math.radians(50), spot_blend=0.15)
+    light("Fill", "POINT", (3.5, -1.0, 2.5), (0.2, 0.5, 1.0), 150)
+    scene.world.node_tree.nodes["Background"].inputs["Color"].default_value = (0.04, 0.04, 0.045, 1)
+    scene.render.resolution_x, scene.render.resolution_y = 1280, 800
+    return scene

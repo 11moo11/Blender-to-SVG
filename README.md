@@ -55,12 +55,17 @@ Keep the Illustrator document in **RGB** while working.
 
 | Group | Contents |
 | --- | --- |
-| `BL-Shapes` | Every visible flat surface in its unlit colour, plus the background |
+| `BL-Shapes` | Every visible surface in its unlit colour, plus the background. A smooth-shaded object is one shape |
 | `BL-Light-<name>` | One group per light, set to Screen. Hide it to turn the light off |
 | `BL-Spot-…` (inside a spotlight) | A clipping group: the falloff gradient, with the cone edge gradient set to Multiply above it |
+| `BL-Detail-…` (on smooth-shaded objects) | Extra gradients set to Screen, building up the shading a single gradient cannot |
 | `BL-Light-Bounced`, `BL-Light-Bounced_detail` | Bounced version only, set to Screen. Lower their opacity for less bounce |
 
 Shadows are cut out of the light shapes, with hard edges.
+
+**Smooth and flat shading** follow the model's setting in Blender (Shade Smooth,
+Shade Auto Smooth, Shade Flat). Flat-shaded models export as facets; smooth ones
+as a single outline filled with gradients.
 
 ## What is reproduced
 
@@ -70,6 +75,7 @@ Shadows are cut out of the light shapes, with hard edges.
 | Diffuse, Emission and Principled materials | Base colour and emission |
 | View transform (AgX, Standard…) and exposure | Applied to all colours |
 | Perspective and orthographic cameras, lens shift | Yes |
+| Smooth shading | Yes, as gradients; simple forms match closely |
 | Text, curves, modifiers, instances | Yes, as their evaluated meshes |
 
 ## What is not (yet)
@@ -80,7 +86,10 @@ Shadows are cut out of the light shapes, with hard edges.
 - Area lights, image textures, world textures
 - Volumetric beams and fog, depth of field, motion blur, bloom, grain,
   compositor effects
-- Smooth shading: curved models come out faceted, as many small paths
+- Exact shading on complex smooth forms: a ring, a face or other twisting
+  shape is approximated, fine relief on a detailed model is flattened, and
+  shadows such a shape casts on itself can look ragged
+- Dense smooth models are slow: a 31,000-face head took about a minute
 - Contact shading from the world light is averaged to one value per surface
 
 Objects hidden in the viewport (the eye icon) are not exported.
@@ -97,8 +106,8 @@ Objects hidden in the viewport (the eye icon) are not exported.
 
 ## Test
 
-`tests/run_test.py` exports two scenes (a small stage, and a monkey head in a
-corner) both ways, renders them with Cycles, draws each SVG in headless
+`tests/run_test.py` exports three scenes (a small stage, a monkey head in a
+corner, and smooth-shaded shapes) both ways, renders them with Cycles, draws each SVG in headless
 Chromium and fails if a picture differs too much.
 It needs `bpy`, `numpy`, `pillow` and Node's `playwright`.
 
@@ -108,6 +117,6 @@ python tests/run_test.py /tmp/svg-test
 
 `tests/test_updater.py` checks the updater against a local stand-in for GitHub.
 
-On both scenes, either way, the mean difference from the render is a few levels
-out of 255.
+The mean difference from the render is a few levels out of 255, except about 7
+for the smooth shapes with bounced light.
 The Illustrator script has not yet been checked inside Illustrator.

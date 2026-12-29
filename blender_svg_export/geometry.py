@@ -133,7 +133,8 @@ def arrangement(polygons, segments):
     out_verts, _, triangles, _, _, _ = delaunay_2d_cdt(verts, edges, [], 0, 1e-3, False)
     points = np.array([(v.x, v.y) for v in out_verts], dtype=float)
     fixed = []
-    for tri in triangles:
+    # Degenerate input can give a face with extra corners: fan it into triangles.
+    for tri in (((face[0], face[i], face[i + 1])) for face in triangles for i in range(1, len(face) - 1)):
         a, b, c = (points[i] for i in tri)
         cross = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
         fixed.append(tuple(tri) if cross >= 0 else (tri[0], tri[2], tri[1]))

@@ -20,7 +20,12 @@ import blender_svg_export  # noqa: E402
 import make_scene  # noqa: E402
 
 # The most each export may differ from its render, out of 255 on average.
-LIMITS = {"stage": 3.5, "monkey": 3.5}
+LIMITS = {"stage": 3.5, "monkey": 3.5, "smooth": 5.0}
+# A bright white room in Cycles is the hardest case for bounced light: only a few
+# gradients stand in for reflections off every wall.
+BOUNCED_LIMITS = dict(LIMITS, smooth=8.5)
+BUILDERS = {"stage": lambda: make_scene.build(transform), "monkey": make_scene.build_monkey,
+            "smooth": make_scene.build_smooth}
 
 out = os.path.abspath(sys.argv[1])
 transform = sys.argv[2] if len(sys.argv) > 2 else "Standard"
@@ -50,7 +55,7 @@ def compare(name, svg, scene, limit):
 
 
 for name, limit in LIMITS.items():
-    scene = make_scene.build(transform) if name == "stage" else make_scene.build_monkey()
+    scene = BUILDERS[name]()
     if not hasattr(bpy.types.Scene, "svg_light_export"):
         blender_svg_export.register()
     svg = os.path.join(out, name + ".svg")
@@ -70,12 +75,18 @@ for name, limit in LIMITS.items():
     # The direct version is held against a render without reflected light.
     scene.cycles.max_bounces = 0
     compare(name, svg, scene, limit)
+    if name == "smooth":
+        # Each curved object must be one shape, not one per facet.
+        shapes = open(svg).read().count('id="BL-Shape-')
+        print("smooth: %d shapes" % shapes)
+        if shapes > 8:
+            failed.append("smooth shapes")
 
     scene.cycles.max_bounces = 8
     scene.cycles.diffuse_bounces = 4
     scene.cycles.samples = 256
     scene.cycles.use_denoising = True
-    compare(name + "_bounced", os.path.join(out, name + "_bounced.svg"), scene, limit)
+    compare(name + "_bounced", os.path.join(out, name + "_bounced.svg"), scene, BOUNCED_LIMITS[name])
 
 print("FAILED: " + ", ".join(failed) if failed else "all scenes within limits")
 

@@ -14,6 +14,7 @@ import bpy
 import numpy as np
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
+from mathutils.geometry import barycentric_transform
 
 from . import bounce, geometry, gradient
 from .scene import collect_faces, collect_lights, to_display, world_radiance
@@ -24,6 +25,9 @@ SMALL_AREA = 2500  # square pixels; smaller regions get a quicker fit
 FLAT_SMALL = 5 / 255  # colour change treated as flat in a small region
 FLAT_LARGE = 1.5 / 255
 FACETED = 8  # an object with more visible planes than this is a curved or detailed model
+CURVE_DETAIL = 12 / 255  # light a curved surface must still lack to get another gradient
+SMOOTH_STOPS = 8.0  # stop smoothing for a single gradient on a curve
+CURVE_GRADIENTS = 6  # most gradients for one lamp on one curved surface
 
 
 LUMINANCE = np.array((0.2126, 0.7152, 0.0722))
@@ -44,6 +48,12 @@ class Surface:
     faces: list = field(default_factory=list)
     cells: list = field(default_factory=list)
     faceted: bool = False
+    # A smooth-shaded region is one surface even though it is not one plane.
+    smooth: bool = False
+    normals: list = field(default_factory=list)  # per face, per corner, toward the camera
+    tree: object = None
+    seen: set = None  # ids of the faces the camera can see
+    reach: float = 0.0  # shadow rays start this far out, or a curve shades itself
 
 
 def build_camera(context, depsgraph):
@@ -63,9 +73,36 @@ def build_camera(context, depsgraph):
     return geometry.Camera(projection @ view, width, height)
 
 
+def smooth_groups(faces):
+    """{id(face): group number} for curved faces that shade into one another."""
+    curved = [f for f in faces if f.draws and f.normals]
+    parent = list(range(len(curved)))
+
+    def root(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    def at(face, point):
+        return min(zip(face.points, face.normals), key=lambda pair: (pair[0] - point).length_squared)[1]
+
+    edges = {}
+    for i, face in enumerate(curved):
+        for j, key in enumerate(face.edge_keys):
+            a, b = face.points[j], face.points[(j + 1) % len(face.points)]
+            others = edges.setdefault((face.owner, face.material.name, key), [])
+            for other in others:
+                if all(at(curved[other], p).dot(at(face, p)) > 0.9999 for p in (a, b)):
+                    parent[root(i)] = root(other)
+            others.append(i)
+    return {id(face): root(i) for i, face in enumerate(curved)}
+
+
 def build_surfaces(camera, faces):
-    """Project the drawable faces and group them by plane."""
+    """Project the drawable faces and group them by plane, or by smooth region."""
     surfaces, polygons, entries = {}, [], []
+    groups = smooth_groups(faces)
     for face in faces:
         if not face.draws:
             continue
@@ -76,16 +113,73 @@ def build_surfaces(camera, faces):
         screen = polygon.mean(axis=0)
         origin, _ = camera.rays([screen])
         normal = face.normal.copy()
-        if normal.dot(Vector(origin[0]) - centre) < 0:
+        away = normal.dot(Vector(origin[0]) - centre) < 0
+        if away:
             normal.negate()
         offset = normal.dot(centre)
-        key = (face.owner, face.material.name, tuple(round(c, 3) for c in normal), round(offset, 3))
+        if face.normals:
+            key = (face.owner, face.material.name, "smooth", groups[id(face)])
+        else:
+            key = (face.owner, face.material.name, tuple(round(c, 3) for c in normal), round(offset, 3))
         if key not in surfaces:
-            surfaces[key] = Surface(face.object_name, face.owner, face.material, normal, offset)
-        surfaces[key].faces.append(face)
+            surfaces[key] = Surface(face.object_name, face.owner, face.material, normal, offset,
+                                    smooth=bool(face.normals))
+        surface = surfaces[key]
+        surface.faces.append(face)
+        if face.normals:
+            surface.normals.append([-n if away else n for n in face.normals])
         polygons.append(polygon)
-        entries.append((face, surfaces[key]))
+        entries.append((face, surface))
+    for surface in surfaces.values():
+        if surface.smooth:
+            surface.tree = face_tree(surface.faces)
+            points = np.array([p for f in surface.faces for p in f.points])
+            surface.reach = 0.03 * float(np.ptp(points, axis=0).max())
     return list(surfaces.values()), polygons, entries
+
+
+def locate(camera, surface, pixels):
+    """World points and shading normals (N, 3) seen at screen positions on a surface."""
+    if not surface.smooth:
+        points, _ = camera.on_plane(pixels, surface.normal, surface.offset)
+        return points, np.tile(np.array(surface.normal), (len(points), 1))
+    pixels = np.asarray(pixels, float).reshape(-1, 2)
+    origins, directions = camera.rays(pixels)
+    points, normals = np.zeros((len(pixels), 3)), np.zeros((len(pixels), 3))
+    found = np.zeros(len(pixels), dtype=bool)
+    for i, (origin, direction) in enumerate(zip(origins.tolist(), directions.tolist())):
+        location, _, index, _ = surface.tree.ray_cast(origin, direction)
+        if index is None:
+            continue
+        a, b, c = surface.faces[index].points
+        na, nb, nc = surface.normals[index]
+        normal = barycentric_transform(location, a, b, c, na, nb, nc)
+        points[i], normals[i], found[i] = location, normal.normalized(), True
+    if not found.all():
+        # A pixel on the very outline can miss: borrow from the nearest that hit.
+        if found.any():
+            known = np.nonzero(found)[0]
+            for i in np.nonzero(~found)[0]:
+                j = known[int(np.argmin(((pixels[known] - pixels[i]) ** 2).sum(axis=1)))]
+                points[i], normals[i] = points[j], normals[j]
+        else:
+            face = surface.faces[0]
+            points[:] = sum(face.points, Vector()) / len(face.points)
+            normals[:] = surface.normal
+    return points, normals
+
+
+def blocked(surface, light, tree, point, normal):
+    """Whether something stands between a surface point and a light."""
+    if light.kind == "SUN":
+        direction, distance = -light.direction, 1e9
+    else:
+        ray = light.position - Vector(point)
+        direction, distance = ray.normalized(), ray.length - 1e-3
+    if surface.smooth and direction.dot(Vector(normal)) <= 0.12:
+        return False  # facing away: already dark from its own shading
+    start = Vector(point) + Vector(normal) * 1e-4 + direction * surface.reach
+    return tree.ray_cast(start, direction, distance - surface.reach)[0] is not None
 
 
 def face_tree(faces):
@@ -135,11 +229,24 @@ def plane_key(surface):
     return (tuple(round(c, 3) for c in surface.normal), round(surface.offset, 3))
 
 
-def receiving_planes(surfaces, verts):
+def receiving_planes(camera, surfaces, verts):
     """Each visible plane once, with the screen box of everything visible on it."""
-    planes = {}
+    planes, facets = {}, []
     for surface in surfaces:
         if not surface.cells:
+            continue
+        if surface.smooth:
+            # Shadows are cut facet by facet on curved surfaces.
+            for face in surface.faces:
+                if id(face) not in surface.seen:
+                    continue  # hidden, so no shadow on it can be seen
+                polygon = camera.polygon(face.points)
+                if polygon is None:
+                    continue
+                normal = face.normal
+                facet = Surface(surface.object_name, surface.owner, surface.material, normal,
+                                normal.dot(face.points[0]), smooth=True)
+                facets.append((facet, polygon.min(axis=0), polygon.max(axis=0)))
             continue
         used = verts[np.unique(np.array(surface.cells))]
         low, high = used.min(axis=0), used.max(axis=0)
@@ -148,7 +255,7 @@ def receiving_planes(surfaces, verts):
             _, other_low, other_high = planes[key]
             low, high = np.minimum(low, other_low), np.maximum(high, other_high)
         planes[key] = (surface, low, high)
-    return list(planes.values())
+    return list(planes.values()) + facets
 
 
 def shadow_segments(camera, planes, edges, light):
@@ -217,6 +324,8 @@ def cone_segments(camera, planes, light):
     if light.kind != "SPOT" or light.half_angle >= math.pi / 2 - 1e-3:
         return segments
     for surface, low, high in planes:
+        if surface.smooth:
+            continue  # the gradient fades curved surfaces, so no cut is needed
         points = cone_points(light, surface.normal, surface.offset)
         pairs = [(a, b) for a, b in zip(points, points[1:]) if a is not None and b is not None]
         if pairs:
@@ -307,13 +416,13 @@ def fit_ellipse(points):
 
 def falloff(light, normal, points):
     """Brightness from distance and tilt at each point, ignoring colour, cone and shadows."""
-    n = np.array(normal)
+    n = np.array(normal)  # one for all points, or one each
     if light.kind == "SUN":
-        cos = max(float(-np.array(light.direction) @ n), 0.0)
-        return np.full(len(points), light.power * cos / math.pi)
+        cos = np.clip(n @ -np.array(light.direction), 0, None)
+        return np.zeros(len(points)) + light.power * cos / math.pi
     to_light = np.array(light.position) - points
     distance = np.maximum(np.linalg.norm(to_light, axis=1), 1e-4)
-    cos = np.clip((to_light / distance[:, None]) @ n, 0, None)
+    cos = np.clip(np.sum(to_light / distance[:, None] * n, axis=1), 0, None)
     return light.power / (4 * math.pi) * cos / distance ** 2 / math.pi
 
 
@@ -337,36 +446,37 @@ def sky_openness(surface, verts, camera, tree, rays=96):
     points, weights, _ = sample_region(verts, surface.cells)
     # Pick by area, or crowds of tiny cells would dominate the average.
     points = points[np.random.default_rng(2).choice(len(points), 48, p=weights / weights.sum())]
-    world, _ = camera.on_plane(points, surface.normal, surface.offset)
+    world, normals = locate(camera, surface, points)
     # A fixed, cosine-weighted spread of directions over the hemisphere.
     index = np.arange(rays) + 0.5
     radius, angle = np.sqrt(index / rays), index * math.pi * (3 - math.sqrt(5))
     height = np.sqrt(1 - index / rays)
-    spin = surface.normal.to_track_quat("Z", "Y")
-    directions = [spin @ Vector((r * math.cos(a), r * math.sin(a), z)) for r, a, z in zip(radius, angle, height)]
+    spread = [Vector((r * math.cos(a), r * math.sin(a), z)) for r, a, z in zip(radius, angle, height)]
     open_rays = 0
-    for point in world:
-        start = Vector(point) + surface.normal * 1e-3
+    for point, normal in zip(world, normals):
+        normal = Vector(normal)
+        spin = normal.to_track_quat("Z", "Y")
+        directions = [spin @ d for d in spread]
+        start = Vector(point) + normal * max(1e-3, surface.reach)
         open_rays += sum(tree.ray_cast(start, d)[0] is None for d in directions)
     return open_rays / (len(world) * rays)
 
 
-def lit_cells(camera, surface, light, tree, centres, points, ignore_cone=False):
-    """Which of a surface's visible cells this light reaches."""
-    lit = (falloff if ignore_cone else brightness)(light, surface.normal, points) > 0
+def lit_cells(surface, light, tree, centres, points, normals, ignore_cone=False):
+    """Which of a surface's visible cells this light reaches.
+
+    A curved surface keeps its dark side, which the gradient shades; only cast
+    shadows are cut out of it.
+    """
+    lit = (falloff if ignore_cone else brightness)(light, normals, points) > 0
+    if surface.smooth and not lit.any():
+        return []
     result = []
-    for cell, point, reached in zip(surface.cells, points, lit):
-        if not reached:
+    for cell, point, normal, reached in zip(surface.cells, points, normals, lit):
+        if not (reached or surface.smooth):
             continue
-        if light.shadows and tree is not None:
-            start = Vector(point) + surface.normal * 1e-4
-            if light.kind == "SUN":
-                hit = tree.ray_cast(start, -light.direction)
-            else:
-                ray = light.position - start
-                hit = tree.ray_cast(start, ray.normalized(), ray.length - 1e-3)
-            if hit[0] is not None:
-                continue
+        if light.shadows and tree is not None and blocked(surface, light, tree, point, normal):
+            continue
         result.append(cell)
     return result
 
@@ -515,22 +625,22 @@ def plan_layers(camera, surfaces, lights, tree, verts, base_linear):
         if not albedo.any():
             continue
         centres = verts[np.array(surface.cells)].mean(axis=1)
-        points, _ = camera.on_plane(centres, surface.normal, surface.offset)
+        points, normals = locate(camera, surface, centres)
         earlier = []  # (light, set of lit cell numbers)
         number_of = {cell: i for i, cell in enumerate(surface.cells)}
         for light in lights:
-            cells = lit_cells(camera, surface, light, tree, centres, points)
+            cells = lit_cells(surface, light, tree, centres, points, normals)
             if not cells or not region_loops(verts, cells):
                 continue
-            rim = cone_ellipse(camera, light, surface)
+            rim = None if surface.smooth else cone_ellipse(camera, light, surface)
             if rim is not None:
                 # The cone gradient fades the light out, so the shape only needs the shadows.
-                reached = set(lit_cells(camera, surface, light, tree, centres, points, ignore_cone=True))
+                reached = set(lit_cells(surface, light, tree, centres, points, normals, ignore_cone=True))
                 inside = cone(light, points) > 0
                 cells = [c for i, c in enumerate(surface.cells) if c in reached or not inside[i]]
             samples, weights, owners = sample_region(verts, cells)
             cell_numbers = np.array([number_of[c] for c in cells])[owners]
-            if soft_spot(light) and region_area(verts, cells) >= SMALL_AREA:
+            if soft_spot(light) and not surface.smooth and region_area(verts, cells) >= SMALL_AREA:
                 extra = rim_samples(camera, light, surface, region_loops(verts, cells))
                 if len(extra):
                     # Each takes the shadows of the nearest ordinary sample.
@@ -539,15 +649,18 @@ def plan_layers(camera, surfaces, lights, tree, verts, base_linear):
                     samples = np.vstack((samples, extra))
                     weights = np.concatenate((weights, np.full(len(extra), share)))
                     cell_numbers = np.concatenate((cell_numbers, cell_numbers[nearest]))
-            world, _ = camera.on_plane(samples, surface.normal, surface.offset)
+            world, shading = locate(camera, surface, samples)
 
             below = np.zeros((len(samples), 3))
             for other, lit in earlier:
                 seen = np.isin(cell_numbers, lit)
-                below += np.outer(brightness(other, surface.normal, world) * seen, other.color)
-            plain = falloff(light, surface.normal, world)
+                below += np.outer(brightness(other, shading, world) * seen, other.color)
+            plain = falloff(light, shading, world)
             shape = cone(light, world)
             mask = shape if soft_spot(light) else None
+            # On a curve the cone needs its own layer only if its edge crosses the surface.
+            if surface.smooth and mask is not None and not (mask.min() < 0.05 and mask.max() > 0.95):
+                mask = None
             if mask is None:
                 plain = plain * shape
             under = base_linear(surface) + albedo * below
@@ -557,6 +670,27 @@ def plan_layers(camera, surfaces, lights, tree, verts, base_linear):
             layers.append(Layer(light, surface, cells, samples, weights, mask, rim))
             earlier.append((light, [number_of[c] for c in cells]))
     return layers, batch
+
+
+def blob_guesses(samples, values, weights):
+    """Starting circles for a local patch of light, around where it is wanted most."""
+    centre = (samples * weights[:, None]).sum(axis=0) / weights.sum()
+    extent = float(np.hypot(*(samples - centre).T).max()) or 1.0
+    peak = samples[int(np.argmax(values * np.sqrt(weights)))]
+    guesses = [(centre[0], centre[1], extent, extent, 0.0, None)]
+    for share in (0.2, 0.45):
+        guesses.append((peak[0], peak[1], extent * share, extent * share, 0.0, None))
+    return guesses + fit_guesses(samples, values, weights)
+
+
+def fit_shape(surface, samples, values, weights, guesses, rim=None, quick=False, under=1.0, smooth=1.0):
+    """A radial gradient, or on curved surfaces a linear one if that is as good."""
+    radial = gradient.fit(samples, values, weights, guesses, rim, quick=quick, under=under, smooth=smooth)
+    if not surface.smooth:
+        return radial
+    linear, error = gradient.fit_linear(samples, values, weights, under, smooth)
+    # Linear is simpler to adjust by hand, so radial has to be clearly better.
+    return radial if gradient.error_of(radial, samples, values, weights, under, smooth) < 0.8 * error else linear
 
 
 def screen_layer(under, over):
@@ -572,6 +706,8 @@ def draw_layer(number, layer, under, full, coned, camera, verts, defs):
         return None
     area = region_area(verts, layer.cells)
     quick = area < SMALL_AREA
+    if layer.surface.smooth and layer.mask is None:
+        return draw_curved(number, layer, under, colors, area, camera, verts, defs)
     mask, rim = layer.mask, None
     if mask is not None and quick:
         # A small facet gets one gradient with the cone built in: simpler to edit.
@@ -588,9 +724,12 @@ def draw_layer(number, layer, under, full, coned, camera, verts, defs):
         fill = hex_color(np.average(colors, axis=0, weights=fit_weights))
     else:
         guesses = fit_guesses(samples, target, fit_weights)
-        fitted = gradient.fit(samples, target, fit_weights, guesses, rim, quick=quick)
+        # Shading on a curve is uneven: keep the stops gentle, or it shows as stripes.
+        smooth = SMOOTH_STOPS if layer.surface.smooth else 1.0
+        fitted = fit_shape(layer.surface, samples, target, fit_weights, guesses, rim, quick=quick, smooth=smooth)
         name = svg_id("BL", "Grad", number)
-        defs.append(radial_gradient(name, fitted, gradient.stops_for(fitted, samples, colors, fit_weights)))
+        defs.append(gradient_def(name, fitted,
+                                 gradient.stops_for(fitted, samples, colors, fit_weights, smooth=smooth)))
         fill = "url(#%s)" % name
     shape = path_data(region_loops(verts, layer.cells))
     label = svg_id(layer.light.name, layer.surface.object_name, number)
@@ -610,7 +749,7 @@ def draw_layer(number, layer, under, full, coned, camera, verts, defs):
     channel_weights = weights[:, None] * (0.02 + colors)
     tones = gradient.tinted_stops(fitted, samples, ratios, channel_weights, np.ones(3), 1e-4)
     mask_name = svg_id("BL", "Cone", number)
-    defs.append(radial_gradient(mask_name, fitted, tones))
+    defs.append(gradient_def(mask_name, fitted, tones))
     clip_name = svg_id("BL", "Clip", number)
     # Grown slightly, so neighbouring surfaces leave no hairline between them.
     grown = path_data([geometry.grow(loop, 0.5) for loop in region_loops(verts, layer.cells)])
@@ -624,6 +763,59 @@ def draw_layer(number, layer, under, full, coned, camera, verts, defs):
                 label, clip_name, label, box, fill, label, box, mask_name))
 
 
+def draw_curved(number, layer, below, colors, area, camera, verts, defs):
+    """Light on a smooth surface: a gradient, plus local ones where that is not enough."""
+    samples = layer.samples
+    # Screen blending hides light added over bright paint, so it matters less there.
+    seen = np.maximum(1 - below, 0) ** 2 + 0.002
+    weights = layer.weights * seen.mean(axis=1)
+    channel_weights = layer.weights[:, None] * seen
+    shape = path_data(region_loops(verts, layer.cells))
+    label = svg_id(layer.light.name, layer.surface.object_name, number)
+    big = area > bounce.BIG * camera.width * camera.height
+    passes = CURVE_GRADIENTS if big else 2 if area >= SMALL_AREA else 1
+    remaining, total, elements = colors, np.zeros_like(colors), []
+    for n in range(passes):
+        level = remaining @ LUMINANCE
+        lacking = level * (1 - total @ LUMINANCE) * (1 - below @ LUMINANCE)
+        if n and np.percentile(lacking, 97) < CURVE_DETAIL:
+            break
+        if np.ptp(remaining, axis=0).max() <= FLAT_LARGE or level.max() < 1 / 512:
+            if n:
+                break
+            drawn = np.tile((remaining * channel_weights).sum(axis=0) / channel_weights.sum(axis=0), (len(samples), 1))
+            fill = hex_color(drawn[0])
+        else:
+            top = max(float(np.percentile(level[seen.mean(axis=1) > 0.01], 99.5)) if (seen.mean(axis=1) > 0.01).any()
+                      else float(level.max()), 1e-3)
+            target = np.clip(level / top, 0, 1)
+            tint = (channel_weights * remaining * level[:, None]).sum(axis=0) / np.maximum(
+                (channel_weights * level[:, None] ** 2).sum(axis=0), 1e-12)
+            # Fall short where another gradient can follow, since light only adds.
+            under = 4.0 if n < passes - 1 else 1.0
+            if n:
+                fitted = gradient.fit(samples, target, weights, blob_guesses(samples, target, weights),
+                                      under=under, local=True)
+            else:
+                guesses = bounce.guesses_for(samples, weights, [], fit_guesses(samples, target, weights))
+                fitted = fit_shape(layer.surface, samples, target, weights, guesses,
+                                   quick=area < SMALL_AREA, under=under)
+            # Extra gradients only add brightness, so none can bring in a stray hue.
+            stops = gradient.tinted_stops(fitted, samples, remaining, channel_weights, tint,
+                                          10.0 if n else 0.002, under)
+            offsets = gradient.offsets_at(fitted[0], samples)
+            drawn = np.column_stack([np.interp(offsets, gradient.OFFSETS, c) for c in stops.T])
+            name = svg_id("BL", "Grad", number, n)
+            defs.append(gradient_def(name, fitted, stops))
+            fill = "url(#%s)" % name
+        elements.append('<path id="BL-%s-%s" fill="%s" fill-rule="evenodd" d="%s"%s/>' % (
+            "Detail" if n else "Lit", svg_id(label, n) if n else label, fill, shape,
+            ' style="mix-blend-mode:screen"' if n else ""))
+        total = 1 - (1 - total) * (1 - drawn)
+        remaining = screen_layer(total, colors)
+    return "".join(elements)
+
+
 def seam_stroke(surface, fill):
     """A hairline in the fill colour, so neighbouring facets leave no gap between them."""
     if not surface.faceted:
@@ -631,29 +823,26 @@ def seam_stroke(surface, fill):
     return ' stroke="%s" stroke-width="0.8" stroke-linejoin="round"' % fill
 
 
-def radial_gradient(name, fitted, colors):
+def gradient_def(name, fitted, colors):
+    stops = "".join('<stop offset="%.4f" stop-color="%s"/>' % (o, hex_color(c))
+                    for o, c in zip(gradient.OFFSETS, colors))
+    if isinstance(fitted[0][0], str):
+        return ('<linearGradient id="%s" gradientUnits="userSpaceOnUse" x1="%.2f" y1="%.2f" x2="%.2f" y2="%.2f">'
+                '%s</linearGradient>' % ((name,) + tuple(fitted[0][1:]) + (stops,)))
     cx, cy, a, b, angle, fx, fy = gradient.describe(fitted)
     return ('<radialGradient id="%s" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1" fx="%.5f" fy="%.5f" '
             'gradientTransform="translate(%.3f %.3f) rotate(%.4f) scale(%.3f %.3f)">%s</radialGradient>' % (
-                name, fx, fy, cx, cy, math.degrees(angle), a, b,
-                "".join('<stop offset="%.4f" stop-color="%s"/>' % (o, hex_color(c))
-                        for o, c in zip(gradient.OFFSETS, colors))))
+                name, fx, fy, cx, cy, math.degrees(angle), a, b, stops))
 
 
-def direct_linear(surface, lights, tree, points, base):
+def direct_linear(surface, lights, tree, points, normals, base):
     """Linear colour of a surface at 3D points from direct light alone."""
     total = np.zeros((len(points), 3))
     for light in lights:
-        value = brightness(light, surface.normal, points)
+        value = brightness(light, normals, points)
         if light.shadows and tree is not None:
             for i in np.nonzero(value > 0)[0]:
-                start = Vector(points[i]) + surface.normal * 1e-4
-                if light.kind == "SUN":
-                    hit = tree.ray_cast(start, -light.direction)
-                else:
-                    ray = light.position - start
-                    hit = tree.ray_cast(start, ray.normalized(), ray.length - 1e-3)
-                if hit[0] is not None:
+                if blocked(surface, light, tree, points[i], normals[i]):
                     value[i] = 0
         total += np.outer(value, light.color)
     return base + surface.material.albedo * total
@@ -673,8 +862,8 @@ def bounce_layers(scene, camera, visible, view, entries, lights, tree, verts, ba
     for number, surface in enumerate(visible):
         mask = ids == number
         if mask.any():
-            points, _ = camera.on_plane(positions[mask], surface.normal, surface.offset)
-            linear[mask] = direct_linear(surface, lights, tree, points, base_linear(surface))
+            points, normals = locate(camera, surface, positions[mask])
+            linear[mask] = direct_linear(surface, lights, tree, points, normals, base_linear(surface))
     under = to_display(scene, linear.reshape(-1, 3).astype(np.float32)).reshape(height, width, 3)
     smooth = bounce.smooth_pixels(under, ids)
 
@@ -706,10 +895,12 @@ def bounce_layers(scene, camera, visible, view, entries, lights, tree, verts, ba
         missing = np.clip((wanted - below) / np.maximum(1 - below, 0.06), 0, 1)
         if len(samples) >= 6:
             missing = np.clip(missing, 0, np.percentile(missing, 99.5, axis=0))
-        shape = loops if surface.faceted else [geometry.grow(loop, 0.5) for loop in loops]
+        shape = loops if surface.faceted or surface.smooth else [geometry.grow(loop, 0.5) for loop in loops]
         area = region_area(verts, surface.cells)
-        layer_count = bounce.LAYERS if area > bounce.BIG * camera.width * camera.height else 1
-        pools = [p for p in (cone_ellipse(camera, light, surface) for light in lights) if p]
+        curved_too = surface.smooth and area >= SMALL_AREA
+        layer_count = bounce.LAYERS if area > bounce.BIG * camera.width * camera.height or curved_too else 1
+        pools = [] if surface.smooth else [
+            p for p in (cone_ellipse(camera, light, surface) for light in lights) if p]
         # Screen blending hides changes over bright paint, so they matter less there.
         room = np.maximum(1 - below, 0)
         seen = room @ LUMINANCE
@@ -743,13 +934,14 @@ def bounce_layers(scene, camera, visible, view, entries, lights, tree, verts, ba
                 guesses = bounce.guesses_for(samples, weights, pools, fit_guesses(samples, target, weights))
                 quick = area < SMALL_AREA
                 bias = 4.0 if pass_number < layer_count - 1 else 1.0
-                fitted = gradient.fit(samples, target, weights, guesses, quick=quick, under=bias, smooth=bounce.SMOOTH)
+                fitted = fit_shape(surface, samples, target, weights, guesses, quick=quick, under=bias,
+                                   smooth=bounce.SMOOTH)
                 colors = gradient.tinted_stops(fitted, samples, missing, channel_weights, tint, pull,
                                                bias, bounce.SMOOTH)
                 offsets = gradient.offsets_at(fitted[0], samples)
                 drawn = np.column_stack([np.interp(offsets, gradient.OFFSETS, c) for c in colors.T])
                 name = svg_id("BL", "Bounce", pass_number, number)
-                defs.append(radial_gradient(name, fitted, colors))
+                defs.append(gradient_def(name, fitted, colors))
                 fill = "url(#%s)" % name
             groups[group].append('<path id="BL-Bounce-%s" fill="%s" fill-rule="evenodd" d="%s"%s/>' % (
                 svg_id(surface.object_name, number, pass_number), fill, path_data(shape),
@@ -812,20 +1004,22 @@ def export(context, path, include_reference=False, lighting="DIRECT"):
         """Cut up the frame and hand each cell to the surface its camera ray hits first."""
         verts, triangles = geometry.arrangement(all_polygons, segments)
         for surface in surfaces:
-            surface.cells = []
+            surface.cells, surface.seen = [], set()
         centres = verts[np.array(triangles)].mean(axis=1)
         ray_origin, ray_direction = camera.rays(centres)
         for triangle, origin, direction in zip(triangles, ray_origin.tolist(), ray_direction.tolist()):
             index = view.ray_cast(origin, direction)[2]
             if index is not None:
-                entries[index][1].cells.append(triangle)
+                face, surface = entries[index]
+                surface.cells.append(triangle)
+                surface.seen.add(id(face))
         return verts
 
     # First pass finds what is visible, so shadows are only projected where needed.
     verts = visible_cells(base_segments)
     segments = list(base_segments)
     casters = [f for f in faces if f.casts]
-    planes = receiving_planes(surfaces, verts)
+    planes = receiving_planes(camera, surfaces, verts)
     for light in lights:
         segments += cone_segments(camera, planes, light)
         if light.shadows:
