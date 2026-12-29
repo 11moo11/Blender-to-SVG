@@ -32,8 +32,9 @@ startup and shows "An update is available" in the tab. The newest
 `Blender_Sync.jsx` is saved next to your exported SVG.
 
 The token is stored unencrypted in Blender's preferences, which is why it should
-be read-only and limited to this repository. Updates come from the branch named
-in the preferences.
+be read-only and limited to this repository. Updates come from `main`, or
+whichever branch is named in the preferences, so a change reaches Blender once
+it is on that branch.
 
 ## Use
 

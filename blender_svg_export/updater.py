@@ -13,7 +13,7 @@ import bpy
 
 API = "https://api.github.com"
 REPOSITORY = "11moo11/Blender-to-SVG"
-BRANCH = "claude/adoring-albattani-cxh0g8"
+BRANCH = "main"
 ADDON_FOLDER = "blender_svg_export"
 SCRIPT_PATH = "illustrator/Blender_Sync.jsx"
 REQUIRED = {"__init__.py", "updater.py", "blender_manifest.toml"}
