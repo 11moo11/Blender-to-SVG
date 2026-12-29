@@ -1,6 +1,7 @@
 """Turn the active camera view into layered SVG."""
 
 import base64
+import functools
 import math
 import os
 import re
@@ -303,6 +304,18 @@ def lit_cells(camera, surface, light, tree, centres, points, ignore_cone=False):
     return result
 
 
+@functools.lru_cache(maxsize=None)
+def barycentric(side):
+    """Centres of the side * side small triangles that tile one triangle."""
+    cells = []
+    for i in range(side):
+        for j in range(side - i):
+            cells.append(((i + 1 / 3) / side, (j + 1 / 3) / side))
+            if j < side - i - 1:
+                cells.append(((i + 2 / 3) / side, (j + 2 / 3) / side))
+    return np.array(cells)
+
+
 def sample_region(verts, triangles):
     """Points spread over the triangles, the area and triangle each one stands for."""
     corners = verts[np.array(triangles)]
@@ -310,22 +323,20 @@ def sample_region(verts, triangles):
     areas = 0.5 * np.abs(ab[:, 0] * ac[:, 1] - ab[:, 1] * ac[:, 0])
     total = areas.sum()
     per_sample = max(total / MAX_SAMPLES, 12.0)
+    usable = areas > min(1e-6, total * 1e-6)
+    sides = np.clip(np.ceil(np.sqrt(areas / per_sample)), 1, 30).astype(int)
     points, weights, owners = [], [], []
-    for number, (tri, area) in enumerate(zip(corners, areas)):
-        if area <= min(1e-6, total * 1e-6):
-            continue
-        side = max(1, min(30, int(math.ceil(math.sqrt(area / per_sample)))))
-        cells = []
-        for i in range(side):
-            for j in range(side - i):
-                cells.append(((i + 1 / 3) / side, (j + 1 / 3) / side))
-                if j < side - i - 1:
-                    cells.append(((i + 2 / 3) / side, (j + 2 / 3) / side))
-        bary = np.array(cells)
-        points.append(tri[0] + bary[:, :1] * (tri[1] - tri[0]) + bary[:, 1:] * (tri[2] - tri[0]))
-        weights.append(np.full(len(cells), area / len(cells)))
-        owners.append(np.full(len(cells), number))
+    for side in np.unique(sides[usable]):
+        numbers = np.nonzero(usable & (sides == side))[0]
+        bary = barycentric(int(side))
+        spread = (corners[numbers, None, 0] + bary[None, :, :1] * ab[numbers, None]
+                  + bary[None, :, 1:] * ac[numbers, None])
+        points.append(spread.reshape(-1, 2))
+        weights.append(np.repeat(areas[numbers] / len(bary), len(bary)))
+        owners.append(np.repeat(numbers, len(bary)))
     points, weights, owners = np.vstack(points), np.concatenate(weights), np.concatenate(owners)
+    order = np.argsort(owners, kind="stable")  # triangle by triangle
+    points, weights, owners = points[order], weights[order], owners[order]
     if len(points) > MAX_SAMPLES * 3:
         keep = np.random.default_rng(1).choice(len(points), MAX_SAMPLES * 3, replace=False, p=weights / weights.sum())
         points, weights, owners = points[keep], np.full(len(keep), total / len(keep)), owners[keep]
@@ -533,17 +544,19 @@ def export(context, path, include_reference=False):
             surface.cells = []
         centres = verts[np.array(triangles)].mean(axis=1)
         ray_origin, ray_direction = camera.rays(centres)
-        for index, (triangle, inside) in enumerate(zip(triangles, origins)):
-            best, depth = None, np.inf
+        planes = [(surface, *surface.normal, surface.offset) for _, surface in entries]
+        count = len(entries)
+        for triangle, inside, (ox, oy, oz), (dx, dy, dz) in zip(
+                triangles, origins, ray_origin.tolist(), ray_direction.tolist()):
+            best, depth = None, math.inf
             for polygon_index in inside:
-                if polygon_index >= len(entries):
+                if polygon_index >= count:
                     continue
-                surface = entries[polygon_index][1]
-                normal = np.array(surface.normal)
-                denom = float(ray_direction[index] @ normal)
+                surface, nx, ny, nz, offset = planes[polygon_index]
+                denom = dx * nx + dy * ny + dz * nz
                 if abs(denom) < 1e-9:
                     continue
-                t = (surface.offset - float(ray_origin[index] @ normal)) / denom
+                t = (offset - (ox * nx + oy * ny + oz * nz)) / denom
                 if t <= depth + 1e-5:  # ties: the later face wins
                     best, depth = surface, min(t, depth)
             if best is not None:

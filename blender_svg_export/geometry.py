@@ -1,5 +1,7 @@
 """Camera projection, clipping, the 2D planar arrangement and region outlines."""
 
+import math
+
 import numpy as np
 from mathutils import Vector
 from mathutils.geometry import delaunay_2d_cdt
@@ -120,44 +122,52 @@ def arrangement(polygons, segments):
 
 def outline(points, triangles):
     """Closed boundary loops of a set of counter-clockwise triangles."""
-    edges = set()
-    for a, b, c in triangles:
-        edges.update(((a, b), (b, c), (c, a)))
+    # An edge is on the boundary when no triangle runs along it the other way.
+    corners = np.asarray(triangles, dtype=np.int64)
+    edges = np.concatenate((corners[:, (0, 1)], corners[:, (1, 2)], corners[:, (2, 0)]))
+    count = len(points)
+    forward = np.sort(edges[:, 0] * count + edges[:, 1])
+    backward = edges[:, 1] * count + edges[:, 0]
+    boundary = forward[np.minimum(np.searchsorted(forward, backward), len(forward) - 1)] != backward
     following = {}
-    for a, b in edges:
-        if (b, a) not in edges:
-            following.setdefault(a, []).append(b)
+    for a, b in edges[boundary].tolist():
+        following.setdefault(a, []).append(b)
     loops = []
-    while following:
-        start = next(iter(following))
-        loop, current = [start], start
-        while True:
-            options = following.get(current)
-            if not options:
-                break
-            nxt = options.pop()
-            if not options:
-                del following[current]
-            if nxt == start:
-                break
-            loop.append(nxt)
-            current = nxt
-        loop = _simplify(points[loop])
-        if len(loop) >= 3:
-            loops.append(loop)
+    # Walk a fixed list: repeatedly asking a shrinking dict for its first key is slow.
+    for start in list(following):
+        while start in following:
+            loop, current = [start], start
+            while True:
+                options = following.get(current)
+                if not options:
+                    break
+                nxt = options.pop()
+                if not options:
+                    del following[current]
+                if nxt == start:
+                    break
+                loop.append(nxt)
+                current = nxt
+            loop = _simplify(points[loop])
+            if len(loop) >= 3:
+                loops.append(loop)
     return loops
 
 
 def _simplify(loop, tolerance=0.02):
     """Drop points that sit on a straight line between their neighbours."""
-    keep = list(loop)
+    keep = loop.tolist()
     i = 0
     while len(keep) > 3 and i < len(keep):
-        a, b, c = keep[i - 1], keep[i], keep[(i + 1) % len(keep)]
-        ac = c - a
-        length = float(np.hypot(*ac))
-        ab = b - a
-        distance = abs(ac[0] * ab[1] - ac[1] * ab[0]) / length if length > 1e-9 else float(np.hypot(*ab))
+        ax, ay = keep[i - 1]
+        bx, by = keep[i]
+        cx, cy = keep[(i + 1) % len(keep)]
+        dx, dy = cx - ax, cy - ay
+        length = math.hypot(dx, dy)
+        if length > 1e-9:
+            distance = abs(dx * (by - ay) - dy * (bx - ax)) / length
+        else:
+            distance = math.hypot(bx - ax, by - ay)
         if distance < tolerance:
             del keep[i]
         else:
