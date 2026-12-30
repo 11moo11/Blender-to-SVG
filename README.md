@@ -59,9 +59,15 @@ Keep the Illustrator document in **RGB** while working.
 
 ## What you get in Illustrator
 
+Your flat colours are at the bottom, and the light lies over them. Recolour a
+shape and the light still falls on it.
+
 | Group | Contents |
 | --- | --- |
-| `BL-Shapes` | Every visible surface in its unlit colour, plus the background. A smooth-shaded object is one shape |
+| `BL-Shapes` | Every visible surface in its paint colour, plus the background. A smooth-shaded object is one shape |
+| `BL-Picture` | With **Trace textures**: the detail of textures and pictures as shapes, in up to **Colours** shades per object, in Normal mode. Hide it for flat colours |
+| `BL-Shading` | All the lighting, set to Multiply. Hide it to see the unlit artwork |
+| `BL-Unlit` (inside `BL-Shading`) | How dark each surface is where no lamp reaches |
 | `BL-Light-<name>` | One group per light, set to Screen. Hide it to turn the light off |
 | `BL-Spot-…` (inside a spotlight) | A clipping group: the falloff gradient, with the cone edge gradient set to Multiply above it |
 | `BL-Form-…` (on smooth-shaded objects) | Where one gradient cannot follow the form: nested flat bands (`BL-Band-…`) that wrap around it, clipped to the object |
@@ -69,22 +75,17 @@ Keep the Illustrator document in **RGB** while working.
 
 Shadows are cut out of the light shapes, with hard edges.
 
-**Paint underneath (prototype)**, off by default, stacks the file the other way
-round: plain paint colours (and the traced textures, in Normal mode) at the
-bottom, and all the lighting in one `BL-Shading` group set to Multiply above
-them. Recolour the paint and the light still falls on it. Paint shows its own
-colour where the frame is most brightly lit; anything brighter than that is
-slightly dulled. It saves to a `_paint` file, so it never overwrites the usual
-one. If Illustrator shows it washed out, run the Sync script or tick **Isolate
-Blending** on `BL-Shading`.
+A shape shows its own paint colour where the frame is most brightly lit.
+Multiply cannot brighten, so anything lit brighter than that is slightly dulled.
+If the file opens pale and washed out, `BL-Shading` has lost its blend mode:
+run the Sync script, or set it to Multiply.
 
-**Trace textures** (on by default) adds a `BL-Picture` group on top, holding
-the detail of textures and pictures as shapes, in up to **Colours** shades per
-object. It works *with* the groups below, not instead of them: darker detail is
-set to Multiply (`BL-Texture-Darken`) and lighter detail to Color Dodge
-(`BL-Texture-Lighten`), so lighting, gradients, shadows and sharp edges still
-come from underneath. On their own these shapes look black and white or tinted;
-hide `BL-Picture` for flat colours.
+**Paint underneath** (on by default) gives the stack above. Untick it for the
+older arrangement, saved to an `_ontop` file: dark shapes at the bottom, the
+`BL-Light` groups adding the colour and brightness, and traced textures on top
+as `BL-Texture-Darken` (Multiply) and `BL-Texture-Lighten` (Color Dodge). It
+can follow highlights a little more closely, but recolouring a shape there
+means recolouring its light shapes too.
 
 With **Solid** fill, a soft spotlight edge becomes a hard one, placed halfway
 across the soft rim, and a smooth object splits into a lit side and a shadow
@@ -114,7 +115,7 @@ as a single outline filled with gradients.
   simple fill on small facets), so fine contact shading is softened
 - Area lights and world textures
 - Photographic texture detail. The traced layer turns it into flat colour
-  shapes; underneath it, a textured object has one average colour
+  shapes; without them, a textured object has one average colour
 - Partial transparency: whatever is over half solid is solid, the rest is gone.
   A plain glass pane is left out
 - See-through objects that are not flat, which export as solid

@@ -1,10 +1,10 @@
 //DESCRIPTION: Brings the latest Blender SVG export into this document and replaces the previous one.
-// Blender Sync v1.5
+// Blender Sync v1.6
 #target illustrator
 
 (function () {
     // ===== CONFIG =====
-    var SCRIPT = { name: "Blender Sync", version: "1.5" };
+    var SCRIPT = { name: "Blender Sync", version: "1.6" };
     var DEFAULTS = {
         svgPath: "",
         debug: false
@@ -157,7 +157,7 @@
 
     // ===== CORE LOGIC =====
     var LAYER_NAMES = ["Blender", "Blender Bounced", "Blender Solid", "Blender Bounced Solid",
-        "Blender Paint", "Blender Bounced Paint", "Blender Paint Solid", "Blender Bounced Paint Solid"];
+        "Blender On Top", "Blender Bounced On Top", "Blender On Top Solid", "Blender Bounced On Top Solid"];
     var GROUP_NAME = "BL-Sync";
     var notes = [];
 
@@ -202,8 +202,8 @@
 
     // Each version has its own layer, so all of them can live in one document.
     function layerName(path) {
-        var found = /(_bounced)?(_paint)?(_solid)?\.svg$/i.exec(path);
-        return "Blender" + (found && found[1] ? " Bounced" : "") + (found && found[2] ? " Paint" : "") +
+        var found = /(_bounced)?(_ontop)?(_solid)?\.svg$/i.exec(path);
+        return "Blender" + (found && found[1] ? " Bounced" : "") + (found && found[2] ? " On Top" : "") +
             (found && found[3] ? " Solid" : "");
     }
 

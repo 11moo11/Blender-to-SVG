@@ -2,7 +2,7 @@
 
 bl_info = {
     "name": "SVG Light Export",
-    "version": (0, 12, 0),
+    "version": (0, 13, 0),
     "blender": (4, 2, 0),
     "location": "View3D > Sidebar > SVG Export",
     "description": "Camera view to layered SVG with gradient or solid lighting",
@@ -41,9 +41,10 @@ class SVGLE_Settings(bpy.types.PropertyGroup):
         description="Add a layer on top that traces the detail of textures and pictures into shapes. "
                     "It works over the colour and light layers; hide it for flat colours")
     paint_under: bpy.props.BoolProperty(
-        name="Paint underneath (prototype)", default=False,
+        name="Paint underneath", default=True,
         description="Put plain paint colours at the bottom and all the lighting in one group "
-                    "set to Multiply above them. Saves to its own _paint file")
+                    "set to Multiply above them. Unticked, the light layers are added on top "
+                    "of dark shapes instead, saved to an _ontop file")
     colours: bpy.props.IntProperty(
         name="Colours", default=10, min=2, max=40,
         description="How many colours each textured object is traced in")

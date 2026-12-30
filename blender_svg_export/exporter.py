@@ -1190,13 +1190,13 @@ def bounce_layers(scene, camera, visible, view, entries, lights, tree, verts, ba
     return defs, lines
 
 
-def output_paths(path, lighting, solid=False, paint_under=False):
+def output_paths(path, lighting, solid=False, paint_under=True):
     """(file, with bounced light) for each SVG the chosen lighting and fill write."""
     stem, extension = os.path.splitext(path)
     if extension.lower() != ".svg":
         stem = path + "camera_view" if path.endswith(("/", os.sep)) else path
         extension = ".svg"
-    tail = ("_paint" if paint_under else "") + ("_solid" if solid else "") + extension
+    tail = ("" if paint_under else "_ontop") + ("_solid" if solid else "") + extension
     both = [(stem + tail, False), (stem + "_bounced" + tail, True)]
     return {"DIRECT": both[:1], "BOUNCED": both[1:], "BOTH": both}[lighting]
 
@@ -1212,7 +1212,7 @@ def write(path, text):
 
 
 def export(context, path, include_reference=False, lighting="DIRECT", solid=False, colours=0,
-           paint_under=False):
+           paint_under=True):
     """Write the SVG or SVGs. Returns a list of warnings.
 
     With `colours`, textures and pictures are also traced in that many colours.
@@ -1227,7 +1227,7 @@ def export(context, path, include_reference=False, lighting="DIRECT", solid=Fals
             bpy.data.meshes.remove(mesh)
 
 
-def build_svg(context, path, include_reference, lighting, solid, colours, copies, paint_under=False):
+def build_svg(context, path, include_reference, lighting, solid, colours, copies, paint_under=True):
     scene = context.scene
     depsgraph = context.evaluated_depsgraph_get()
     warnings = set()
