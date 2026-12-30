@@ -2,7 +2,7 @@
 
 bl_info = {
     "name": "SVG Light Export",
-    "version": (0, 11, 0),
+    "version": (0, 12, 0),
     "blender": (4, 2, 0),
     "location": "View3D > Sidebar > SVG Export",
     "description": "Camera view to layered SVG with gradient or solid lighting",
@@ -40,6 +40,10 @@ class SVGLE_Settings(bpy.types.PropertyGroup):
         name="Trace textures", default=True,
         description="Add a layer on top that traces the detail of textures and pictures into shapes. "
                     "It works over the colour and light layers; hide it for flat colours")
+    paint_under: bpy.props.BoolProperty(
+        name="Paint underneath (prototype)", default=False,
+        description="Put plain paint colours at the bottom and all the lighting in one group "
+                    "set to Multiply above them. Saves to its own _paint file")
     colours: bpy.props.IntProperty(
         name="Colours", default=10, min=2, max=40,
         description="How many colours each textured object is traced in")
@@ -63,13 +67,15 @@ class SVGLE_OT_export(bpy.types.Operator):
         try:
             warnings = exporter.export(context, path, settings.include_reference, settings.lighting,
                                        settings.fill == "SOLID",
-                                       settings.colours if settings.trace_pictures else 0)
+                                       settings.colours if settings.trace_pictures else 0,
+                                       settings.paint_under)
         except exporter.ExportError as error:
             self.report({"ERROR"}, str(error))
             return {"CANCELLED"}
         for text in warnings:
             self.report({"WARNING"}, text)
-        written = exporter.output_paths(path, settings.lighting, settings.fill == "SOLID")
+        written = exporter.output_paths(path, settings.lighting, settings.fill == "SOLID",
+                                        settings.paint_under)
         names = " and ".join(os.path.basename(p) for p, _ in written)
         self.report({"INFO"}, "Exported %s in %.1fs" % (names, time.time() - start))
         return {"FINISHED"}
@@ -93,13 +99,15 @@ class SVGLE_PT_panel(bpy.types.Panel):
         solid = settings.fill == "SOLID"
         outputs = layout.box().column(align=True)
         outputs.label(text="This will write:")
-        for path, bounced in exporter.output_paths(settings.filepath or "//", settings.lighting, solid):
+        for path, bounced in exporter.output_paths(settings.filepath or "//", settings.lighting, solid,
+                                                   settings.paint_under):
             name = os.path.basename(path.replace("//", "", 1))
             kind = ("bounced" if bounced else "direct") + (", solid" if solid else "")
             outputs.label(text="%s  (%s)" % (name, kind), icon="FILE")
         if settings.lighting != "DIRECT":
             outputs.label(text="Blender pauses while it renders", icon="TIME")
 
+        layout.prop(settings, "paint_under")
         layout.prop(settings, "trace_pictures")
         if settings.trace_pictures:
             layout.prop(settings, "colours")

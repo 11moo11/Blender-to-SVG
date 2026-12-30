@@ -1,10 +1,10 @@
 //DESCRIPTION: Brings the latest Blender SVG export into this document and replaces the previous one.
-// Blender Sync v1.4
+// Blender Sync v1.5
 #target illustrator
 
 (function () {
     // ===== CONFIG =====
-    var SCRIPT = { name: "Blender Sync", version: "1.4" };
+    var SCRIPT = { name: "Blender Sync", version: "1.5" };
     var DEFAULTS = {
         svgPath: "",
         debug: false
@@ -156,7 +156,8 @@
     }
 
     // ===== CORE LOGIC =====
-    var LAYER_NAMES = ["Blender", "Blender Bounced", "Blender Solid", "Blender Bounced Solid"];
+    var LAYER_NAMES = ["Blender", "Blender Bounced", "Blender Solid", "Blender Bounced Solid",
+        "Blender Paint", "Blender Bounced Paint", "Blender Paint Solid", "Blender Bounced Paint Solid"];
     var GROUP_NAME = "BL-Sync";
     var notes = [];
 
@@ -201,8 +202,9 @@
 
     // Each version has its own layer, so all of them can live in one document.
     function layerName(path) {
-        var found = /(_bounced)?(_solid)?\.svg$/i.exec(path);
-        return "Blender" + (found && found[1] ? " Bounced" : "") + (found && found[2] ? " Solid" : "");
+        var found = /(_bounced)?(_paint)?(_solid)?\.svg$/i.exec(path);
+        return "Blender" + (found && found[1] ? " Bounced" : "") + (found && found[2] ? " Paint" : "") +
+            (found && found[3] ? " Solid" : "");
     }
 
     function hideOtherVersions(doc, keep) {
@@ -268,6 +270,10 @@
         if (depth < 4) LOG.data("item depth=" + depth + " type=" + item.typename + " name=" + name);
         if (startsWith(name, "BL-Light") || startsWith(name, "BL-Detail")) { item.blendingMode = BlendModes.SCREEN; counts.screen++; }
         else if (startsWith(name, "BL-Mask")) { item.blendingMode = BlendModes.MULTIPLY; counts.multiply++; }
+        else if (startsWith(name, "BL-Shading")) {
+            item.blendingMode = BlendModes.MULTIPLY; counts.multiply++;
+            try { item.isIsolated = true; } catch (e) { LOG.warn("isolate failed " + name); }
+        }
         else if (startsWith(name, "BL-Texture-Darken")) { item.blendingMode = BlendModes.MULTIPLY; }
         else if (startsWith(name, "BL-Texture-Lighten")) { item.blendingMode = BlendModes.COLORDODGE; }
         else if (startsWith(name, "BL-Spot")) { try { item.isIsolated = true; } catch (e) { LOG.warn("isolate failed " + name); } }

@@ -20,17 +20,24 @@ TOLERANCE = 0.7  # how far an outline may stray, in pixels of the picture
 MAX_POINTS = 20000  # per shape
 
 
-def layer(scene, camera, paint, levels, verts, colours, hex_color, path_data):
+def layer(scene, camera, paint, levels, verts, colours, hex_color, path_data, reference=None):
     """(defs, lines) for the picture layer, or two empty lists.
 
     `levels` gives, per surface, the light it is under where it is lit: the
     differences are worked out as they will look there.
+
+    With `reference`, the light that paint is shown under, the shapes are instead
+    the paint's own colours, to lie underneath the lighting.
     """
     if paint is None:
         return [], []
     height, width = paint.labels.shape
     scale = np.array((camera.width / width, camera.height / height))
-    ratios = differences(scene, paint, levels)
+    if reference is None:
+        ratios = differences(scene, paint, levels)
+        values = (np.clip(np.log(ratios), LOW, HIGH) - LOW) / (HIGH - LOW)
+    else:
+        values = painted_colours(scene, paint, reference)
 
     groups = {}
     for index, surface in enumerate(paint.surfaces):
@@ -48,15 +55,26 @@ def layer(scene, camera, paint, levels, verts, colours, hex_color, path_data):
         rows, cols = np.nonzero(mask)
         top, left = max(rows.min() - 4, 0), max(cols.min() - 4, 0)
         window = (slice(top, rows.max() + 5), slice(left, cols.max() + 5))
-        shapes = trace(ratios[window], mask[window], colours)
-        if not any(np.abs(ratio - 1).max() > PLAIN for _, ratio in shapes):
-            continue
+        shapes = trace(values[window], mask[window], colours)
+        if reference is None:
+            shapes = [(loops, np.exp(value * (HIGH - LOW) + LOW)) for loops, value in shapes]
+            if not any(np.abs(ratio - 1).max() > PLAIN for _, ratio in shapes):
+                continue
+        elif len(shapes) < 2:
+            continue  # its flat colour says as much
 
         name = safe(paint.surfaces[members[0]].object_name)
         clip_id = "picture%d" % number
         defs.append('<clipPath id="%s"><path clip-rule="evenodd" d="%s"/></clipPath>' % (clip_id, path_data(clip)))
         paths = [path_data([(loop + (left, top)) * scale for loop in loops] if loops else clip)
                  for loops, _ in shapes]
+        if reference is not None:
+            lighter.append('<g id="BL-Picture-%s-%d" clip-path="url(#%s)">' % (name, number, clip_id))
+            for i, (_, colour) in enumerate(shapes):
+                lighter.append('<path id="BL-Trace-%s-%d-%d" fill="%s" fill-rule="evenodd" d="%s"/>' % (
+                    name, number, i, hex_color(colour), paths[i]))
+            lighter.append("</g>")
+            continue
         # Shapes run dark to light, so only the last ones have anything to dodge.
         first = next((i for i, (_, ratio) in enumerate(shapes) if ratio.max() > 1 + PLAIN), len(shapes))
         for target, title, start, fill in (
@@ -70,6 +88,9 @@ def layer(scene, camera, paint, levels, verts, colours, hex_color, path_data):
                     title, name, number, i, hex_color(fill(shapes[i][1])), paths[i]))
             target.append("</g>")
 
+    if reference is not None:
+        return defs, ['<g id="BL-Picture">'] + lighter + ["</g>"] if lighter else []
+
     lines = []
     for title, mode, content in (("Darken", "multiply", darker), ("Lighten", "color-dodge", lighter)):
         if content:
@@ -82,6 +103,17 @@ def layer(scene, camera, paint, levels, verts, colours, hex_color, path_data):
 
 def safe(name):
     return "".join(c if c.isalnum() else "_" for c in name)
+
+
+def painted_colours(scene, paint, reference):
+    """Each pixel's paint as displayed under the reference light."""
+    values = np.zeros(paint.albedo.shape, np.float32)
+    used = paint.labels >= 0
+    if used.any():
+        glow = paint.glow[used] if paint.glow is not None else np.array(
+            [s.material.emission for s in paint.surfaces])[paint.labels[used]]
+        values[used] = to_display(scene, (paint.albedo[used] * reference + glow).astype(np.float32))
+    return values
 
 
 def differences(scene, paint, levels):
@@ -142,13 +174,13 @@ def calm(image):
     return result
 
 
-def trace(ratios, mask, colours):
-    """Stacked shapes [(loops, ratio)], darkest first.
+def trace(values, mask, colours):
+    """Stacked shapes [(loops, value)] of an image in 0..1, darkest first.
 
     Each shape also covers every lighter one, so no gap can open between
     neighbours. The first covers the whole object (loops is None).
     """
-    values = calm((np.clip(np.log(ratios), LOW, HIGH) - LOW) / (HIGH - LOW))
+    values = calm(values)
     centres = palette(values[mask], colours)
     centres = centres[np.argsort(centres.sum(axis=1))]
     nearest = np.argmin(np.stack([((values - c) ** 2).sum(axis=2) for c in centres]), axis=0)
@@ -166,5 +198,5 @@ def trace(ratios, mask, colours):
             if not loops:
                 continue
         own = values[mask & (winner == index)].mean(axis=0)
-        shapes.append((loops, np.exp(own * (HIGH - LOW) + LOW)))
+        shapes.append((loops, own))
     return shapes

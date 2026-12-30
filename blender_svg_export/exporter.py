@@ -25,6 +25,8 @@ SMALL_AREA = 2500  # square pixels; smaller regions get a quicker fit
 FLAT_SMALL = 5 / 255  # colour change treated as flat in a small region
 FLAT_LARGE = 1.5 / 255
 FACETED = 8  # an object with more visible planes than this is a curved or detailed model
+REFERENCE_LIGHT = 98  # percentile of the frame's light at which paint shows its own colour
+DARKEST_PAINT = 0.05  # reflectance used to work out light on a channel darker than this
 FORM_TOLERANCE = 7 / 255  # how far one gradient may stray on a curve before contours are drawn
 BAND_STEP = 4 / 255  # change in light from one contour to the next
 MOST_BANDS = 40
@@ -1035,7 +1037,33 @@ def light_level(camera, surface, lights, tree, verts, most=40):
     return lit[np.argsort(lit @ gradient.LUMINANCE)[int(0.6 * (len(lit) - 1))]]
 
 
-def bounce_layers(scene, camera, visible, view, entries, lights, tree, verts, base_linear, solid=False):
+def reference_light(camera, surfaces, lights, tree, verts, ambient, openness, most=200):
+    """One brightness that stands for "fully lit" across the frame."""
+    levels, weights = [], []
+    for surface in surfaces:
+        corners = verts[np.array(surface.cells)]
+        ab, ac = corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]
+        areas = 0.5 * np.abs(ab[:, 0] * ac[:, 1] - ab[:, 1] * ac[:, 0])
+        picked = slice(None, None, max(1, len(corners) // most))
+        centres, share = corners.mean(axis=1)[picked], areas[picked]
+        if not surface.material.albedo.any() or not share.sum():
+            continue
+        points, normals = locate(camera, surface, centres)
+        white = replace(surface, material=replace(surface.material, albedo=np.ones(3)))
+        light = direct_linear(white, lights, tree, points, normals, ambient * openness[id(surface)])
+        levels.append(light.max(axis=1))
+        weights.append(share * areas.sum() / share.sum())
+    if not levels:
+        return 1.0
+    levels, weights = np.concatenate(levels), np.concatenate(weights)
+    order = np.argsort(levels)
+    total = np.cumsum(weights[order])
+    found = levels[order][np.searchsorted(total, total[-1] * REFERENCE_LIGHT / 100)]
+    return float(found) if found > 0 else 1.0
+
+
+def bounce_layers(scene, camera, visible, view, entries, lights, tree, verts, base_linear, solid=False,
+                  divisor=None):
     """(defs, svg lines) that add bounced light on top of the direct layers."""
     image = bounce.render(scene, min(bounce.RENDER_WIDTH, camera.width))
     height, width = image.shape[:2]
@@ -1052,6 +1080,12 @@ def bounce_layers(scene, camera, visible, view, entries, lights, tree, verts, ba
             points, normals = locate(camera, surface, positions[mask])
             linear[mask] = direct_linear(surface, lights, tree, points, normals, base_linear(surface))
     under = to_display(scene, linear.reshape(-1, 3).astype(np.float32)).reshape(height, width, 3)
+    if divisor is not None:  # both as shares of each surface's paint colour
+        image = image.copy()
+        for number, surface in enumerate(visible):
+            mask = ids == number
+            under[mask] = np.clip(under[mask] / divisor[id(surface)], 0, 1)
+            image[mask] = np.clip(image[mask] / divisor[id(surface)], 0, 1)
     smooth = bounce.smooth_pixels(under, ids)
 
     defs, groups = [], {"Bounced": [], "Bounced_detail": []}
@@ -1156,13 +1190,13 @@ def bounce_layers(scene, camera, visible, view, entries, lights, tree, verts, ba
     return defs, lines
 
 
-def output_paths(path, lighting, solid=False):
+def output_paths(path, lighting, solid=False, paint_under=False):
     """(file, with bounced light) for each SVG the chosen lighting and fill write."""
     stem, extension = os.path.splitext(path)
     if extension.lower() != ".svg":
         stem = path + "camera_view" if path.endswith(("/", os.sep)) else path
         extension = ".svg"
-    tail = ("_solid" if solid else "") + extension
+    tail = ("_paint" if paint_under else "") + ("_solid" if solid else "") + extension
     both = [(stem + tail, False), (stem + "_bounced" + tail, True)]
     return {"DIRECT": both[:1], "BOUNCED": both[1:], "BOTH": both}[lighting]
 
@@ -1177,20 +1211,23 @@ def write(path, text):
     os.replace(temporary, path)
 
 
-def export(context, path, include_reference=False, lighting="DIRECT", solid=False, colours=0):
+def export(context, path, include_reference=False, lighting="DIRECT", solid=False, colours=0,
+           paint_under=False):
     """Write the SVG or SVGs. Returns a list of warnings.
 
     With `colours`, textures and pictures are also traced in that many colours.
+    With `paint_under`, plain paint colours lie at the bottom and all the
+    lighting is one group multiplied over them.
     """
     copies = {}  # meshes kept for rendering, to cut shapes out and measure colours
     try:
-        return build_svg(context, path, include_reference, lighting, solid, colours, copies)
+        return build_svg(context, path, include_reference, lighting, solid, colours, copies, paint_under)
     finally:
         for mesh, _ in copies.values():
             bpy.data.meshes.remove(mesh)
 
 
-def build_svg(context, path, include_reference, lighting, solid, colours, copies):
+def build_svg(context, path, include_reference, lighting, solid, colours, copies, paint_under=False):
     scene = context.scene
     depsgraph = context.evaluated_depsgraph_get()
     warnings = set()
@@ -1260,25 +1297,48 @@ def build_svg(context, path, include_reference, lighting, solid, colours, copies
     def base_linear(surface):
         return surface.material.albedo * ambient * openness[id(surface)] + surface.material.emission
 
+    paints = []
+    if paint_under:
+        reference_level = reference_light(camera, visible, lights, tree, verts, ambient, openness)
+        paints = [s.material.albedo * reference_level + s.material.emission for s in visible]
+        # Light is worked out as a share of the paint colour; a channel the paint
+        # hardly has still needs a value to take a share of.
+        for surface in visible:
+            if surface.material.albedo.max() > 1e-3:
+                surface.material = replace(surface.material,
+                                           albedo=np.maximum(surface.material.albedo, DARKEST_PAINT))
+        paints += [s.material.albedo * reference_level + s.material.emission for s in visible]
+
     # Broad lights go underneath, shaped ones on top.
     lights.sort(key=lambda l: ({"SUN": 0, "POINT": 1, "SPOT": 2}[l.kind], l.name))
     layers, batch = plan_layers(camera, visible, lights, tree, verts, base_linear, solid)
 
     # Everything goes through the view transform in one go.
-    fixed = [ambient] + [base_linear(surface) for surface in visible]
+    fixed = [ambient] + [base_linear(surface) for surface in visible] + paints
     display = to_display(scene, np.vstack([np.array(fixed)] + batch).astype(np.float32))
     background = display[0]
     base_colors = {id(s): display[1 + i] for i, s in enumerate(visible)}
+    paint_colors, divisor = {}, None
+    if paint_under:
+        count = len(visible)
+        paint_colors = {id(s): display[1 + count + i] for i, s in enumerate(visible)}
+        divisor = {id(s): np.maximum(display[1 + 2 * count + i], 1 / 255) for i, s in enumerate(visible)}
+        base_colors = {key: np.clip(c / divisor[key], 0, 1) for key, c in base_colors.items()}
     cursor = len(fixed)
+
+    def shown(values, surface):
+        return values if divisor is None else np.clip(values / divisor[id(surface)], 0, 1)
 
     defs, light_paths = [], {light.name: [] for light in lights}
     for number, layer in enumerate(layers):
         count = len(layer.samples)
-        under, full, coned = (display[cursor + k * count:cursor + (k + 1) * count] for k in range(3))
+        under, full, coned = (shown(display[cursor + k * count:cursor + (k + 1) * count], layer.surface)
+                              for k in range(3))
         cursor += 3 * count
         if layer.grid is not None:
             size = len(layer.grid.rows)
-            floor, shaded = display[cursor:cursor + size], display[cursor + size:cursor + 2 * size]
+            floor = shown(display[cursor:cursor + size], layer.surface)
+            shaded = shown(display[cursor + size:cursor + 2 * size], layer.surface)
             cursor += 2 * size
             element = draw_form(number, layer, under, coned, floor, shaded, camera, verts, defs)
         elif solid:
@@ -1288,7 +1348,7 @@ def build_svg(context, path, include_reference, lighting, solid, colours, copies
         if element:
             light_paths[layer.light.name].append(element)
 
-    outputs = output_paths(path, lighting, solid)
+    outputs = output_paths(path, lighting, solid, paint_under)
     bounce_defs, bounce_lines = [], []
     if any(bounced for _, bounced in outputs):
         eevee = scene.render.engine.startswith("BLENDER_EEVEE")
@@ -1297,7 +1357,7 @@ def build_svg(context, path, include_reference, lighting, solid, colours, copies
                          "Turn it on in Render properties and export again")
         try:
             bounce_defs, bounce_lines = bounce_layers(
-                scene, camera, visible, view, entries, lights, tree, verts, base_linear, solid)
+                scene, camera, visible, view, entries, lights, tree, verts, base_linear, solid, divisor)
         except RuntimeError as error:
             raise ExportError("Could not render the bounced light: %s" % error) from None
 
@@ -1305,19 +1365,28 @@ def build_svg(context, path, include_reference, lighting, solid, colours, copies
     fill = "none" if scene.render.film_transparent else hex_color(background)
     body = ['<g id="BL-Shapes">',
             '<rect id="BL-Frame" x="0" y="0" width="%d" height="%d" fill="%s"/>' % (w, h, fill)]
+    shade = []  # the unlit surfaces again, as the bottom of the multiplied group
     for number, surface in enumerate(visible):
         loops = region_loops(verts, surface.cells)
-        if loops:
-            fill = hex_color(base_colors[id(surface)])
-            body.append('<path id="%s" fill="%s" fill-rule="evenodd" d="%s"%s/>' % (
-                svg_id("BL", "Shape", surface.object_name, number), fill, path_data(loops),
-                seam_stroke(surface, fill)))
+        if not loops:
+            continue
+        fill = hex_color((paint_colors if paint_under else base_colors)[id(surface)])
+        body.append('<path id="%s" fill="%s" fill-rule="evenodd" d="%s"%s/>' % (
+            svg_id("BL", "Shape", surface.object_name, number), fill, path_data(loops),
+            seam_stroke(surface, fill)))
+        if paint_under:
+            # Stroked, or the bright paint would glint through between shapes.
+            dark = hex_color(base_colors[id(surface)])
+            shade.append('<path id="%s" fill="%s" fill-rule="evenodd" d="%s" stroke="%s" stroke-width="0.8" '
+                         'stroke-linejoin="round"/>' % (
+                             svg_id("BL", "Unlit", surface.object_name, number), dark, path_data(loops), dark))
     body.append("</g>")
+    lit = []
     for light in lights:
         if light_paths[light.name]:
-            body.append('<g id="%s" style="mix-blend-mode:screen">' % escape(svg_id("BL", "Light", light.name)))
-            body.extend(light_paths[light.name])
-            body.append("</g>")
+            lit.append('<g id="%s" style="mix-blend-mode:screen">' % escape(svg_id("BL", "Light", light.name)))
+            lit.extend(light_paths[light.name])
+            lit.append("</g>")
     reference = []
     if include_reference:
         reference.append('<g id="BL-Reference" display="none"><image x="0" y="0" width="%d" height="%d" '
@@ -1325,17 +1394,26 @@ def build_svg(context, path, include_reference, lighting, solid, colours, copies
 
     picture_defs, picture_lines = [], []
     if painted is not None:
-        levels = {id(s): light_level(camera, s, lights, tree, verts) + ambient * openness[id(s)]
-                  for s in painted.surfaces}
+        levels = None if paint_under else {
+            id(s): light_level(camera, s, lights, tree, verts) + ambient * openness[id(s)]
+            for s in painted.surfaces}
         picture_defs, picture_lines = picture.layer(
-            scene, camera, painted, levels, verts, colours, hex_color, path_data)
+            scene, camera, painted, levels, verts, colours, hex_color, path_data,
+            reference_level if paint_under else None)
 
     for target, bounced in outputs:
         out = ['<?xml version="1.0" encoding="UTF-8"?>',
                '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" '
                'version="1.1" width="%d" height="%d" viewBox="0 0 %d %d">' % (w, h, w, h),
                "<defs>%s</defs>" % "\n".join(defs + (bounce_defs if bounced else []) + picture_defs)]
-        out += body + (bounce_lines if bounced else []) + picture_lines + reference
+        light_lines = lit + (bounce_lines if bounced else [])
+        if paint_under:  # paint first, then all the light as one group multiplied over it
+            out += body + picture_lines
+            out += ['<g id="BL-Shading" style="mix-blend-mode:multiply;isolation:isolate">',
+                    '<g id="BL-Unlit">'] + shade + ["</g>"] + light_lines + ["</g>"]
+        else:
+            out += body + light_lines + picture_lines
+        out += reference
         out.append("</svg>")
         write(target, "\n".join(out))
     return sorted(warnings)

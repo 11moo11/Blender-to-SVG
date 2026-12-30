@@ -69,6 +69,15 @@ Keep the Illustrator document in **RGB** while working.
 
 Shadows are cut out of the light shapes, with hard edges.
 
+**Paint underneath (prototype)**, off by default, stacks the file the other way
+round: plain paint colours (and the traced textures, in Normal mode) at the
+bottom, and all the lighting in one `BL-Shading` group set to Multiply above
+them. Recolour the paint and the light still falls on it. Paint shows its own
+colour where the frame is most brightly lit; anything brighter than that is
+slightly dulled. It saves to a `_paint` file, so it never overwrites the usual
+one. If Illustrator shows it washed out, run the Sync script or tick **Isolate
+Blending** on `BL-Shading`.
+
 **Trace textures** (on by default) adds a `BL-Picture` group on top, holding
 the detail of textures and pictures as shapes, in up to **Colours** shades per
 object. It works *with* the groups below, not instead of them: darker detail is
