@@ -1195,16 +1195,18 @@ def bounce_layers(scene, camera, visible, view, entries, lights, tree, verts, ba
             weights = channel_weights.mean(axis=1)
             # Later gradients only add brightness, in the surface's own hue.
             pull = bounce.PULL if pass_number == 0 else 10.0
-            visible_part = missing[seen > 0.04] if (seen > 0.04).any() else missing
-            flat = len(samples) < 40 or np.ptp(np.percentile(visible_part, (3, 97), axis=0), axis=0).max() <= bounce.FLAT
+            typical = (channel_weights * missing).sum(axis=0) / channel_weights.sum(axis=0)
+            # A channel already at white can hold anything: keep it from tinting the layer.
+            shown = channel_weights.mean(axis=0)
+            typical = (shown * typical + bounce.HIDDEN * (shown @ typical) / shown.sum()) / (shown + bounce.HIDDEN)
+            # A gradient is only worth having where its changes can be seen.
+            shows = missing * room
+            flat = len(samples) < 40 or np.ptp(np.percentile(shows, (3, 97), axis=0), axis=0).max() <= bounce.FLAT
             if flat:
                 if pass_number:
                     break
-                typical = np.median(visible_part, axis=0)
-                prior = tint * (typical @ LUMINANCE)
-                trust = channel_weights.mean(axis=0)
-                drawn = np.tile((trust * typical + 0.05 * prior) / (trust + 0.05), (len(samples), 1))
-                fill = hex_color(drawn[0])
+                drawn = np.tile(typical, (len(samples), 1))
+                fill = hex_color(typical)
             else:
                 top = max(float(np.percentile(level[seen > 0.04] if (seen > 0.04).any() else level, 99.5)), 1e-3)
                 target = np.clip(level / top, 0, 1)
@@ -1213,8 +1215,10 @@ def bounce_layers(scene, camera, visible, view, entries, lights, tree, verts, ba
                 bias = 4.0 if pass_number < layer_count - 1 else 1.0
                 fitted = fit_shape(surface, samples, target, weights, guesses, quick=quick, under=bias,
                                    smooth=bounce.SMOOTH)
+                # Extra gradients only add where they must, so they rest at nothing.
+                rest = 0.0 if pass_number else float(typical @ LUMINANCE)
                 colors = gradient.tinted_stops(fitted, samples, missing, channel_weights, tint, pull,
-                                               bias, bounce.SMOOTH)
+                                               bias, bounce.SMOOTH, rest, bounce.SETTLE, len(samples))
                 offsets = gradient.offsets_at(fitted[0], samples)
                 drawn = np.column_stack([np.interp(offsets, gradient.OFFSETS, c) for c in colors.T])
                 name = svg_id("BL", "Bounce", pass_number, number)

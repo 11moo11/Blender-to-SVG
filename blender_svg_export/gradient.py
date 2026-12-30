@@ -245,7 +245,8 @@ def stops_for(fitted, samples, channels, weights, under=1.0, smooth=1.0):
     return np.column_stack(columns)
 
 
-def tinted_stops(fitted, samples, channels, weights, tint, pull, under=1.0, smooth=1.0):
+def tinted_stops(fitted, samples, channels, weights, tint, pull, under=1.0, smooth=1.0, rest=None, settle=0.0,
+                 full=None):
     """Stop colours that keep one hue unless the data clearly says otherwise.
 
     Fitting red, green and blue on their own lets them drift apart wherever one
@@ -253,22 +254,26 @@ def tinted_stops(fitted, samples, channels, weights, tint, pull, under=1.0, smoo
     is fitted first, and each channel is drawn toward `tint` times that.
 
     `weights` is (N, 3): how much each channel can be seen at each sample.
+    Stops that few samples reach are drawn toward the brightness `rest`, as
+    firmly as `settle`, or they would swing to anything at all. The data is
+    weighed against that as a share of `full`, the weight it would have if every
+    sample could be seen perfectly; left out, the data counts as all there is.
     """
     params, dark = fitted
     t = offsets_at(params, samples)
     overall = weights.mean(axis=1)
-    scale = overall.sum()
+    scale = overall.sum() if full is None else full
     level = channels @ LUMINANCE
 
-    def solve(values, w, prior=None):
+    def solve(values, w, prior, pull):
         stops = solve_stops(t, values, w, dark, smooth, prior, pull)[0]
         if under != 1.0:
             over = np.interp(t, OFFSETS, stops) > values
             stops = solve_stops(t, values, np.where(over, w * under, w), dark, smooth, prior, pull)[0]
         return stops
 
-    base = solve(level, overall / scale)
-    return np.column_stack([solve(channels[:, c], weights[:, c] / scale, np.clip(base * tint[c], 0, 1))
+    base = solve(level, overall / scale, None if rest is None else np.full(len(OFFSETS), rest), settle)
+    return np.column_stack([solve(channels[:, c], weights[:, c] / scale, np.clip(base * tint[c], 0, 1), pull)
                             for c in range(3)])
 
 
