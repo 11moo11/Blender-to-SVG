@@ -11,6 +11,12 @@ from mathutils import Vector
 
 MESHABLE = {"MESH", "CURVE", "FONT", "SURFACE", "META"}
 CURVED = 0.99996  # a corner normal half a degree off its face means smooth shading
+# Where each kind of shader takes its colour from.
+COLOUR_INPUTS = {"BSDF_PRINCIPLED": "Base Color", "BSDF_METALLIC": "Base Color", "EMISSION": "Color",
+                 "BSDF_DIFFUSE": "Color", "BSDF_GLOSSY": "Color", "BSDF_ANISOTROPIC": "Color",
+                 "BSDF_GLASS": "Color", "BSDF_REFRACTION": "Color", "BSDF_TRANSLUCENT": "Color",
+                 "BSDF_TOON": "Color", "BSDF_SHEEN": "Color", "BSDF_VELVET": "Color",
+                 "SUBSURFACE_SCATTERING": "Color"}
 
 
 @dataclass
@@ -20,6 +26,8 @@ class Material:
     emission: np.ndarray  # linear RGB added regardless of lights
     see_through: bool = False  # may have parts that let the view and light past
     sheen: float = 0.0  # what a Principled shader adds under plain white light
+    textured: bool = False  # its colour has to be measured from a picture
+    glows: bool = False  # and it gives off light of its own
 
 
 @dataclass
@@ -33,7 +41,7 @@ class Face:
     draws: bool
     casts: bool
     normals: list = None  # one per point, only where Blender shades the face as curved
-    source: tuple = None  # (mesh copy, object colour, world matrix), only for see-through materials
+    source: tuple = None  # (mesh copy, object colour, world matrix), only for materials to be rendered
 
 
 @dataclass
@@ -92,6 +100,28 @@ def sheen_of(mat):
     return 0.0
 
 
+def paint_of(mat, surface):
+    """(colour needs measuring, gives off light) for a material."""
+    if mat.node_tree is None:
+        return False, False
+    shaders = [n for n in shader_nodes(mat.node_tree) if n.type in COLOUR_INPUTS]
+    if not shaders:
+        return False, False
+    linked = glows = False
+    for node in shaders:
+        linked |= node.inputs[COLOUR_INPUTS[node.type]].is_linked
+        if node.type == "EMISSION":
+            glows = True
+        elif node.type == "BSDF_PRINCIPLED":
+            strength = node.inputs["Emission Strength"]
+            if strength.is_linked or strength.default_value > 0:
+                glows = True
+                linked |= node.inputs["Emission Color"].is_linked or strength.is_linked
+    # Mixes and node groups cannot be read from the nodes either.
+    plain = {"EMISSION", "BSDF_DIFFUSE", "BSDF_PRINCIPLED"}
+    return linked or surface is None or surface.type not in plain, glows
+
+
 def material_info(mat, warnings):
     if mat is None:
         return Material("default", np.full(3, 0.8), np.zeros(3))
@@ -99,13 +129,14 @@ def material_info(mat, warnings):
     emission = np.zeros(3)
     see_through = can_be_see_through(mat)
     sheen = sheen_of(mat) if see_through else 0.0
-    if see_through:
-        warnings = set()  # its colour is taken from a render, not read from the nodes
     node = None
     if mat.node_tree:
         outputs = [n for n in mat.node_tree.nodes if n.type == "OUTPUT_MATERIAL" and n.is_active_output]
         if outputs and outputs[0].inputs["Surface"].is_linked:
             node = outputs[0].inputs["Surface"].links[0].from_node
+    textured, glows = paint_of(mat, node) if node is not None else (False, False)
+    if textured or see_through:
+        warnings = set()  # its colour is taken from a render, not read from the nodes
 
     def color_of(socket):
         if socket.is_linked:
@@ -127,7 +158,7 @@ def material_info(mat, warnings):
             emission = color_of(node.inputs["Emission Color"]) * strength
     else:
         warnings.add("Material '%s' has an unsupported shader; its viewport colour is used" % mat.name)
-    return Material(mat.name, albedo, emission, see_through, sheen)
+    return Material(mat.name, albedo, emission, see_through, sheen, textured, glows)
 
 
 def _newell_normal(points):
@@ -181,7 +212,11 @@ def keep_mesh(obj, mesh, copies):
 
 
 def collect_faces(depsgraph, warnings, copies):
-    """Faces of everything renderable. See-through meshes are also copied into `copies`."""
+    """Faces of everything renderable.
+
+    Meshes that will need rendering, to be cut out or to measure their colour,
+    are also copied into `copies`.
+    """
     faces = []
     materials = {}
     owner = 0
@@ -240,7 +275,7 @@ def collect_faces(depsgraph, warnings, copies):
                         normals = [-n for n in normals]
                 keys = [frozenset((a, b)) for a, b in zip(piece, piece[1:] + piece[:1])]
                 source = None
-                if materials[key].see_through:
+                if materials[key].see_through or materials[key].textured:
                     kept = kept or keep_mesh(obj, mesh, copies)
                     source = (*kept, matrix)
                 faces.append(Face(obj.name, owner, materials[key], points, normal, keys, draws, casts,

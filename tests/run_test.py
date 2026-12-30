@@ -121,6 +121,20 @@ for name, limit in LIMITS.items():
     scene.cycles.max_bounces = 0
     compare_solid(name + "_solid", os.path.join(out, name + "_solid.svg"), scene)
 
+# Textures: a flat fill cannot show their detail, but their colours must come through.
+scene = make_scene.build_textured()
+if not hasattr(bpy.types.Scene, "svg_light_export"):
+    blender_svg_export.register()
+scene.svg_light_export.filepath = os.path.join(out, "textured.svg")
+scene.svg_light_export.lighting = "BOTH"
+scene.svg_light_export.fill = "SOLID"
+scene.cycles.max_bounces = 8
+scene.cycles.diffuse_bounces = 4
+assert bpy.ops.svgle.export() == {"FINISHED"}
+compare_solid("textured_bounced_solid", os.path.join(out, "textured_bounced_solid.svg"), scene)
+scene.cycles.max_bounces = 0
+compare_solid("textured_solid", os.path.join(out, "textured_solid.svg"), scene)
+
 print("FAILED: " + ", ".join(failed) if failed else "all scenes within limits")
 
 # The bpy module can hang while shutting down, so leave directly.

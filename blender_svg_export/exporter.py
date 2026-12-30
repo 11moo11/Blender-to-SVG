@@ -16,7 +16,7 @@ from mathutils import Vector
 from mathutils.bvhtree import BVHTree
 from mathutils.geometry import barycentric_transform
 
-from . import bounce, cutout, geometry, gradient
+from . import bounce, cutout, geometry, gradient, paint
 from .scene import collect_faces, collect_lights, to_display, world_radiance
 
 MIN_REGION_AREA = 0.3  # square pixels
@@ -1094,15 +1094,23 @@ def write(path, text):
 
 def export(context, path, include_reference=False, lighting="DIRECT", solid=False):
     """Write the SVG or SVGs. Returns a list of warnings."""
+    copies = {}  # meshes kept for rendering, to cut shapes out and measure colours
+    try:
+        return build_svg(context, path, include_reference, lighting, solid, copies)
+    finally:
+        for mesh, _ in copies.values():
+            bpy.data.meshes.remove(mesh)
+
+
+def build_svg(context, path, include_reference, lighting, solid, copies):
     scene = context.scene
     depsgraph = context.evaluated_depsgraph_get()
     warnings = set()
     camera = build_camera(context, depsgraph)
-    copies = {}
     faces = collect_faces(depsgraph, warnings, copies)
     lights = collect_lights(depsgraph, warnings)
     ambient = world_radiance(scene, warnings)
-    faces = cutout.apply(context, camera, faces, copies, warnings)
+    faces = cutout.apply(context, camera, faces, warnings)
 
     surfaces, polygons, entries = build_surfaces(camera, faces)
     if not surfaces:
@@ -1148,6 +1156,7 @@ def export(context, path, include_reference=False, lighting="DIRECT", solid=Fals
         verts = visible_cells(segments)
     # Slivers too thin to see would have nothing to sample.
     visible = [s for s in surfaces if region_area(verts, s.cells) >= MIN_REGION_AREA]
+    paint.apply(context, camera, visible, view, entries, warnings)
     planes_of = Counter(s.owner for s in visible)
     for surface in visible:
         surface.faceted = planes_of[surface.owner] > FACETED

@@ -83,6 +83,7 @@ as a single outline filled with gradients.
 | --- | --- |
 | Point, spot and sun lights | Gradients; strength, colour, cone and blend are read from the light |
 | Diffuse, Emission and Principled materials | Base colour and emission |
+| Image textures, vertex colours, mixes, node groups | One flat colour per shape: the average of what the camera sees of it |
 | View transform (AgX, Standard…) and exposure | Applied to all colours |
 | Perspective and orthographic cameras, lens shift | Yes |
 | Smooth shading | Yes, as gradients; simple forms match closely |
@@ -94,8 +95,10 @@ as a single outline filled with gradients.
 - Soft shadows, specular highlights and reflections
 - Bounced light is approximated with a few gradients per surface (one flat or
   simple fill on small facets), so fine contact shading is softened
-- Area lights, world textures, and image textures (a see-through object gets
-  one averaged colour from its picture)
+- Area lights and world textures
+- Texture detail. A textured object gets its average colour, so one object that
+  holds many differently coloured stones comes out in one colour; separate it in
+  Blender to keep them apart
 - Partial transparency: whatever is over half solid is solid, the rest is gone.
   A plain glass pane is left out
 - See-through objects that are not flat, which export as solid
@@ -115,6 +118,8 @@ Objects hidden in the viewport (the eye icon) are not exported.
   Principled works, but its highlights are dropped.
 - Set each light's **Radius** to 0, since shadows export with hard edges.
 - Keep the world dark or flat.
+- Measuring texture colours takes a quick extra render, so a textured scene
+  exports a few seconds slower.
 - For cut-outs, use a flat plane per picture. Each one takes a second or two
   longer to export.
 - In EEVEE, turn on **Raytracing** (Render properties), or there is no bounced
@@ -124,8 +129,9 @@ Objects hidden in the viewport (the eye icon) are not exported.
 ## Test
 
 `tests/run_test.py` exports four scenes (a small stage, a monkey head in a
-corner, smooth-shaded shapes, and a cut-out card) both ways, renders them with Cycles, draws each SVG in headless
-Chromium and fails if a picture differs too much.
+corner, smooth-shaded shapes, and a cut-out card) both ways, renders them with
+Cycles, draws each SVG in headless Chromium and fails if a picture differs too
+much. It also checks that a textured stage keeps its colours.
 It needs `bpy`, `numpy`, `pillow` and Node's `playwright`.
 
 ```bash

@@ -202,3 +202,43 @@ def build_cutout():
     card.name = "card"
     card.data.materials.append(mat)
     return scene
+
+
+def build_textured():
+    """The stage with every colour painted by a mottled image, under a strong,
+    pulled-down exposure. Textured surfaces must keep their colours.
+    """
+    scene = build()
+    rng = np.random.default_rng(5)
+    noise = np.repeat(np.repeat(rng.uniform(0.4, 1.6, (32, 32)), 8, 0), 8, 1)
+    for mat in bpy.data.materials:
+        shader = next(n for n in mat.node_tree.nodes if n.type == "BSDF_DIFFUSE")
+        color = np.array(shader.inputs["Color"].default_value[:3])
+        linear = np.clip(color * noise[..., None], 0, 1)
+        stored = np.where(linear <= 0.0031308, linear * 12.92, 1.055 * linear ** (1 / 2.4) - 0.055)
+        pixels = np.ones(noise.shape + (4,), np.float32)
+        pixels[..., :3] = stored
+        picture = bpy.data.images.new(mat.name, noise.shape[1], noise.shape[0], alpha=True)
+        picture.pixels.foreach_set(pixels.ravel())
+        picture.pack()
+        texture = mat.node_tree.nodes.new("ShaderNodeTexImage")
+        texture.image = picture
+        mat.node_tree.links.new(texture.outputs["Color"], shader.inputs["Color"])
+
+    for obj in scene.collection.all_objects:
+        if obj.type != "MESH":
+            continue
+        mesh = obj.data
+        points = np.array([mesh.vertices[loop.vertex_index].co for loop in mesh.loops])
+        across, up = np.ptp(points, axis=0).argsort()[::-1][:2]
+        uv = points[:, (across, up)]
+        uv = (uv - uv.min(axis=0)) / np.ptp(uv, axis=0)
+        mesh.uv_layers.new().uv.foreach_set("vector", uv.astype(np.float32).ravel())
+
+    for obj in scene.collection.all_objects:
+        if obj.type == "LIGHT":
+            obj.data.energy *= 2 ** 4.22
+    scene.view_settings.view_transform = "AgX"
+    scene.view_settings.look = "AgX - Low Contrast"
+    scene.view_settings.exposure = -4.22
+    return scene

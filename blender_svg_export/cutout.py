@@ -7,8 +7,6 @@ visibility, shadows and lighting need nothing special.
 """
 
 import math
-import os
-import tempfile
 
 import bpy
 import numpy as np
@@ -16,6 +14,7 @@ from mathutils import Matrix, Vector
 
 from . import geometry
 from .scene import Face, Material
+from .studio import Studio
 
 SOLID = 0.5  # alpha from which a spot counts as solid
 SPECK = 12.0  # smallest island or hole kept, in square pixels of the export
@@ -25,19 +24,8 @@ SAMPLES = 64
 MAX_POINTS = 2000  # per object, so a grainy texture cannot stall the export
 
 
-def apply(context, camera, faces, copies, warnings):
-    """Replace the faces of see-through objects with the outlines of their solid parts.
-
-    `copies` holds the meshes kept for this; they are removed here.
-    """
-    try:
-        return replaced(context, camera, faces, warnings)
-    finally:
-        for mesh, _ in copies.values():
-            bpy.data.meshes.remove(mesh)
-
-
-def replaced(context, camera, faces, warnings):
+def apply(context, camera, faces, warnings):
+    """Replace the faces of see-through objects with the outlines of their solid parts."""
     groups = {}
     for face in faces:
         if face.material.see_through:
@@ -180,45 +168,31 @@ def render(context, mesh, color, matrix, material_name, centre, u, v, n, spans, 
     """The object seen straight on, under plain white light and in the dark.
 
     Returns two (height, width, 4) arrays of linear, premultiplied colour, bottom
-    row first. Everything made for this is removed again.
+    row first.
     """
-    made = []  # (collection, data-block), removed in reverse
-
-    def keep(collection, block):
-        made.append((collection, block))
-        return block
-
-    try:
-        scene = keep(bpy.data.scenes, bpy.data.scenes.new("svgle_cutout"))
-        scene.frame_set(context.scene.frame_current)
-
-        twin = keep(bpy.data.objects, bpy.data.objects.new("svgle_cutout", mesh))
-        twin.matrix_world = matrix
+    with Studio(context) as studio:
+        scene = studio.scene
+        twin = studio.add("svgle_cutout", mesh, matrix)
         twin.color = color
-        scene.collection.objects.link(twin)
 
         # Any other material on the object is made invisible.
         nothing = None
         for slot in twin.material_slots:
             if slot.material is not None and slot.material.name != material_name:
-                if nothing is None:
-                    nothing = keep(bpy.data.materials, clear_material())
+                nothing = nothing or studio.clear_material()
                 slot.link = "OBJECT"
                 slot.material = nothing
 
-        lens = keep(bpy.data.cameras, bpy.data.cameras.new("svgle_cutout"))
+        lens = studio.keep(bpy.data.cameras, bpy.data.cameras.new("svgle_cutout"))
         lens.type = "ORTHO"
         lens.ortho_scale = float(spans.max())
         distance = float(spans.max()) * 2 + 1
         lens.clip_start, lens.clip_end = distance * 0.01, distance * 3
-        eye = keep(bpy.data.objects, bpy.data.objects.new("svgle_cutout", lens))
         place = Matrix((u, v, n)).transposed().to_4x4()
         place.translation = Vector(centre + n * distance)
-        eye.matrix_world = place
-        scene.collection.objects.link(eye)
-        scene.camera = eye
+        scene.camera = studio.add("svgle_cutout", lens, place)
 
-        world = keep(bpy.data.worlds, bpy.data.worlds.new("svgle_cutout"))
+        world = studio.keep(bpy.data.worlds, bpy.data.worlds.new("svgle_cutout"))
         world.use_nodes = True
         nodes = world.node_tree.nodes
         nodes.clear()
@@ -228,51 +202,16 @@ def render(context, mesh, color, matrix, material_name, centre, u, v, n, spans, 
         world.node_tree.links.new(light.outputs[0], output.inputs["Surface"])
         scene.world = world
 
-        render_settings = scene.render
-        render_settings.engine = "CYCLES"
-        scene.cycles.use_denoising = False
-        scene.cycles.use_adaptive_sampling = False
         scene.cycles.max_bounces = 1
-        scene.cycles.transparent_max_bounces = 32
         scene.cycles.film_transparent_glass = True
         scene.cycles.filter_width = 0.8
-        render_settings.film_transparent = True
-        render_settings.resolution_x, render_settings.resolution_y = int(width), int(height)
-        render_settings.resolution_percentage = 100
-        render_settings.use_compositing = render_settings.use_sequencer = False
-        settings = render_settings.image_settings
-        if hasattr(settings, "media_type"):
-            settings.media_type = "IMAGE"
-        settings.file_format = "OPEN_EXR"
-        settings.color_mode, settings.color_depth = "RGBA", "32"
 
-        with tempfile.TemporaryDirectory() as folder:
-            results = []
-            for index, strength in enumerate((1.0, 0.0)):
-                light.inputs["Strength"].default_value = strength
-                scene.cycles.samples = SAMPLES if strength else 8
-                render_settings.filepath = os.path.join(folder, "cut%d.exr" % index)
-                bpy.ops.render.render(write_still=True, scene=scene.name)
-                image = bpy.data.images.load(render_settings.filepath)
-                pixels = np.empty(int(width) * int(height) * 4, np.float32)
-                image.pixels.foreach_get(pixels)
-                bpy.data.images.remove(image)
-                results.append(pixels.reshape(int(height), int(width), 4))
+        results = []
+        for strength in (1.0, 0.0):
+            light.inputs["Strength"].default_value = strength
+            scene.cycles.samples = SAMPLES if strength else 8
+            results.append(studio.photograph(width, height))
         return results
-    finally:
-        for collection, block in reversed(made):
-            collection.remove(block)
-
-
-def clear_material():
-    material = bpy.data.materials.new("svgle_clear")
-    material.use_nodes = True
-    nodes = material.node_tree.nodes
-    nodes.clear()
-    shader = nodes.new("ShaderNodeBsdfTransparent")
-    output = nodes.new("ShaderNodeOutputMaterial")
-    material.node_tree.links.new(shader.outputs[0], output.inputs["Surface"])
-    return material
 
 
 def blur(picture, sigma):
