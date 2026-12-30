@@ -1215,10 +1215,15 @@ def bounce_layers(scene, camera, visible, view, entries, lights, tree, verts, ba
                 bias = 4.0 if pass_number < layer_count - 1 else 1.0
                 fitted = fit_shape(surface, samples, target, weights, guesses, quick=quick, under=bias,
                                    smooth=bounce.SMOOTH)
+                # On a nearly white surface there is little to measure: count it as
+                # little, and hold the stops steady, or they swing into stripes.
                 # Extra gradients only add where they must, so they rest at nothing.
-                rest = 0.0 if pass_number else float(typical @ LUMINANCE)
+                steady = ()
+                if channel_weights.mean() < bounce.WHITE:
+                    rest = 0.0 if pass_number else float(typical @ LUMINANCE)
+                    steady = (rest, bounce.SETTLE, len(samples))
                 colors = gradient.tinted_stops(fitted, samples, missing, channel_weights, tint, pull,
-                                               bias, bounce.SMOOTH, rest, bounce.SETTLE, len(samples))
+                                               bias, bounce.SMOOTH, *steady)
                 offsets = gradient.offsets_at(fitted[0], samples)
                 drawn = np.column_stack([np.interp(offsets, gradient.OFFSETS, c) for c in colors.T])
                 name = svg_id("BL", "Bounce", pass_number, number)

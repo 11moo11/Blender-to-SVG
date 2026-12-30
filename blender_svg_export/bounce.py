@@ -23,7 +23,8 @@ BIG = 0.03  # share of the frame from which a surface gets extra gradients
 LAYERS = 2  # most gradients stacked on one surface
 SMOOTH = 200  # bounced light has no sharp bands, so its stops are smoothed harder
 PULL = 0.004  # how firmly the first gradient keeps the surface's hue
-SETTLE = 0.00005  # how firmly stops with little to go on rest at the surface's usual value
+WHITE = 0.12  # a surface showing less than this of its bounced light counts as nearly white
+SETTLE = 0.00005  # how firmly its stops with little to go on rest at its usual value
 HIDDEN = 0.01  # a colour channel that shows less than this is pulled toward the others
 
 
