@@ -69,6 +69,13 @@ Keep the Illustrator document in **RGB** while working.
 
 Shadows are cut out of the light shapes, with hard edges.
 
+**Trace textures** (on by default) adds a `BL-Picture` group on top. Every
+textured object and picture is rendered as it looks, lighting included, sorted
+into the number of **Colours** you pick, and traced as shapes, with a gradient
+on those that shade off (Gradients fill). **Hide `BL-Picture` to get the flat
+colours and the separate lights back**: the traced colours have the lighting
+baked in, so switching a light off does not change them.
+
 With **Solid** fill, a soft spotlight edge becomes a hard one, placed halfway
 across the soft rim, and a smooth object splits into a lit side and a shadow
 side.
@@ -96,9 +103,8 @@ as a single outline filled with gradients.
 - Bounced light is approximated with a few gradients per surface (one flat or
   simple fill on small facets), so fine contact shading is softened
 - Area lights and world textures
-- Texture detail. A textured object gets its average colour, so one object that
-  holds many differently coloured stones comes out in one colour; separate it in
-  Blender to keep them apart
+- Photographic texture detail. The traced layer turns it into flat colour
+  shapes; underneath it, a textured object has one average colour
 - Partial transparency: whatever is over half solid is solid, the rest is gone.
   A plain glass pane is left out
 - See-through objects that are not flat, which export as solid

@@ -28,6 +28,7 @@ class Material:
     sheen: float = 0.0  # what a Principled shader adds under plain white light
     textured: bool = False  # its colour has to be measured from a picture
     glows: bool = False  # and it gives off light of its own
+    pictured: bool = False  # something is painted on it, worth tracing
 
 
 @dataclass
@@ -101,12 +102,12 @@ def sheen_of(mat):
 
 
 def paint_of(mat, surface):
-    """(colour needs measuring, gives off light) for a material."""
+    """(colour needs measuring, gives off light, has something painted on it)."""
     if mat.node_tree is None:
-        return False, False
+        return False, False, False
     shaders = [n for n in shader_nodes(mat.node_tree) if n.type in COLOUR_INPUTS]
     if not shaders:
-        return False, False
+        return False, False, False
     linked = glows = False
     for node in shaders:
         linked |= node.inputs[COLOUR_INPUTS[node.type]].is_linked
@@ -119,7 +120,7 @@ def paint_of(mat, surface):
                 linked |= node.inputs["Emission Color"].is_linked or strength.is_linked
     # Mixes and node groups cannot be read from the nodes either.
     plain = {"EMISSION", "BSDF_DIFFUSE", "BSDF_PRINCIPLED"}
-    return linked or surface is None or surface.type not in plain, glows
+    return linked or surface is None or surface.type not in plain, glows, linked
 
 
 def material_info(mat, warnings):
@@ -134,7 +135,7 @@ def material_info(mat, warnings):
         outputs = [n for n in mat.node_tree.nodes if n.type == "OUTPUT_MATERIAL" and n.is_active_output]
         if outputs and outputs[0].inputs["Surface"].is_linked:
             node = outputs[0].inputs["Surface"].links[0].from_node
-    textured, glows = paint_of(mat, node) if node is not None else (False, False)
+    textured, glows, pictured = paint_of(mat, node) if node is not None else (False, False, False)
     if textured or see_through:
         warnings = set()  # its colour is taken from a render, not read from the nodes
 
@@ -158,7 +159,7 @@ def material_info(mat, warnings):
             emission = color_of(node.inputs["Emission Color"]) * strength
     else:
         warnings.add("Material '%s' has an unsupported shader; its viewport colour is used" % mat.name)
-    return Material(mat.name, albedo, emission, see_through, sheen, textured, glows)
+    return Material(mat.name, albedo, emission, see_through, sheen, textured, glows, pictured)
 
 
 def _newell_normal(points):

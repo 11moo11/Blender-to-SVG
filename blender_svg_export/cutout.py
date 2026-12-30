@@ -123,7 +123,7 @@ def trace_object(context, camera, instances, warnings):
     emission = black[..., :3][solid].sum(axis=0) / max(black[..., 3][solid].sum(), 1e-9)
     albedo = white[..., :3][solid].sum(axis=0) / weight - emission
     albedo = (albedo - material.sheen) / (1 - material.sheen)
-    cut = Material(material.name, np.clip(albedo, 0, 1), np.maximum(emission, 0))
+    cut = Material(material.name, np.clip(albedo, 0, 1), np.maximum(emission, 0), pictured=material.pictured)
 
     verts, triangles = geometry.arrangement(loops, [])
     if not triangles:
@@ -227,7 +227,7 @@ def blur(picture, sigma):
     return picture
 
 
-def outlines(alpha, tolerance, speck):
+def outlines(alpha, tolerance, speck, most=MAX_POINTS):
     """Closed outlines, in pixels, around the solid parts of an alpha picture."""
     loops = contours(np.pad(alpha, 1), SOLID)
     while True:
@@ -238,7 +238,7 @@ def outlines(alpha, tolerance, speck):
             simple = reduce_loop(loop, tolerance)
             if len(simple) >= 3:
                 kept.append(simple - 0.5)  # from padded pixel centres to picture corners
-        if sum(len(loop) for loop in kept) <= MAX_POINTS:
+        if sum(len(loop) for loop in kept) <= most:
             return kept
         tolerance, speck = tolerance * 1.4, speck * 1.8
 

@@ -2,7 +2,7 @@
 
 bl_info = {
     "name": "SVG Light Export",
-    "version": (0, 8, 0),
+    "version": (0, 9, 0),
     "blender": (4, 2, 0),
     "location": "View3D > Sidebar > SVG Export",
     "description": "Camera view to layered SVG with gradient or solid lighting",
@@ -36,6 +36,13 @@ class SVGLE_Settings(bpy.types.PropertyGroup):
         description="Where the SVG is written. Keep the same path to sync into Illustrator")
     lighting: bpy.props.EnumProperty(name="Lighting", items=LIGHTING, default="DIRECT")
     fill: bpy.props.EnumProperty(name="Fill", items=FILL, default="GRADIENT")
+    trace_pictures: bpy.props.BoolProperty(
+        name="Trace textures", default=True,
+        description="Add a layer on top that traces textures and pictures into colour shapes. "
+                    "Hide it in Illustrator to get the flat colours back")
+    colours: bpy.props.IntProperty(
+        name="Colours", default=10, min=2, max=40,
+        description="How many colours each textured object is traced in")
     include_reference: bpy.props.BoolProperty(
         name="Include render", default=False,
         description="Render the frame and put it in the SVG as a hidden reference image")
@@ -55,7 +62,8 @@ class SVGLE_OT_export(bpy.types.Operator):
         start = time.time()
         try:
             warnings = exporter.export(context, path, settings.include_reference, settings.lighting,
-                                       settings.fill == "SOLID")
+                                       settings.fill == "SOLID",
+                                       settings.colours if settings.trace_pictures else 0)
         except exporter.ExportError as error:
             self.report({"ERROR"}, str(error))
             return {"CANCELLED"}
@@ -92,6 +100,9 @@ class SVGLE_PT_panel(bpy.types.Panel):
         if settings.lighting != "DIRECT":
             outputs.label(text="Blender pauses while it renders", icon="TIME")
 
+        layout.prop(settings, "trace_pictures")
+        if settings.trace_pictures:
+            layout.prop(settings, "colours")
         layout.prop(settings, "include_reference")
         button = layout.row()
         button.scale_y = 1.4

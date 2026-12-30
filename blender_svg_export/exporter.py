@@ -16,7 +16,7 @@ from mathutils import Vector
 from mathutils.bvhtree import BVHTree
 from mathutils.geometry import barycentric_transform
 
-from . import bounce, cutout, geometry, gradient, paint
+from . import bounce, cutout, geometry, gradient, paint, picture
 from .scene import collect_faces, collect_lights, to_display, world_radiance
 
 MIN_REGION_AREA = 0.3  # square pixels
@@ -1092,17 +1092,20 @@ def write(path, text):
     os.replace(temporary, path)
 
 
-def export(context, path, include_reference=False, lighting="DIRECT", solid=False):
-    """Write the SVG or SVGs. Returns a list of warnings."""
+def export(context, path, include_reference=False, lighting="DIRECT", solid=False, colours=0):
+    """Write the SVG or SVGs. Returns a list of warnings.
+
+    With `colours`, textures and pictures are also traced in that many colours.
+    """
     copies = {}  # meshes kept for rendering, to cut shapes out and measure colours
     try:
-        return build_svg(context, path, include_reference, lighting, solid, copies)
+        return build_svg(context, path, include_reference, lighting, solid, colours, copies)
     finally:
         for mesh, _ in copies.values():
             bpy.data.meshes.remove(mesh)
 
 
-def build_svg(context, path, include_reference, lighting, solid, copies):
+def build_svg(context, path, include_reference, lighting, solid, colours, copies):
     scene = context.scene
     depsgraph = context.evaluated_depsgraph_get()
     warnings = set()
@@ -1231,11 +1234,19 @@ def build_svg(context, path, include_reference, lighting, solid, copies):
                          'xlink:href="data:image/png;base64,%s"/></g>' % (w, h, reference_image(scene)))
 
     for target, bounced in outputs:
+        picture_defs, picture_lines = [], []
+        if colours:
+            try:
+                picture_defs, picture_lines = picture.layer(
+                    scene, camera, visible, verts, colours, solid, bounced, "picture",
+                    hex_color, path_data, gradient_def)
+            except RuntimeError as error:
+                raise ExportError("Could not render the pictures to trace: %s" % error) from None
         out = ['<?xml version="1.0" encoding="UTF-8"?>',
                '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" '
                'version="1.1" width="%d" height="%d" viewBox="0 0 %d %d">' % (w, h, w, h),
-               "<defs>%s</defs>" % "\n".join(defs + (bounce_defs if bounced else []))]
-        out += body + (bounce_lines if bounced else []) + reference
+               "<defs>%s</defs>" % "\n".join(defs + (bounce_defs if bounced else []) + picture_defs)]
+        out += body + (bounce_lines if bounced else []) + picture_lines + reference
         out.append("</svg>")
         write(target, "\n".join(out))
     return sorted(warnings)

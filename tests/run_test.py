@@ -65,7 +65,7 @@ def compare_solid(name, svg, scene):
     subprocess.run(["node", os.path.join(ROOT, "tests", "rasterize.js"), svg, raster], check=True)
     a = np.array(Image.open(render).convert("RGB"), float).mean(axis=(0, 1))
     b = np.array(Image.open(raster).convert("RGB"), float).mean(axis=(0, 1))
-    gradients = open(svg).read().count("url(#")
+    gradients = open(svg).read().count('fill="url(#')
     print("%s: %d KB, %d gradients, average colour off by %.2f (limit %.1f)" % (
         name, os.path.getsize(svg) // 1024, gradients, np.abs(a - b).max(), SOLID_LIMIT))
     if gradients or np.abs(a - b).max() > SOLID_LIMIT:
@@ -134,6 +134,11 @@ assert bpy.ops.svgle.export() == {"FINISHED"}
 compare_solid("textured_bounced_solid", os.path.join(out, "textured_bounced_solid.svg"), scene)
 scene.cycles.max_bounces = 0
 compare_solid("textured_solid", os.path.join(out, "textured_solid.svg"), scene)
+# The traced layer must be there, and be the only place the textures' detail is.
+traced = open(os.path.join(out, "textured_solid.svg")).read().count('id="BL-Trace-')
+print("textured: %d traced shapes" % traced)
+if traced < 8:
+    failed.append("traced textures")
 
 print("FAILED: " + ", ".join(failed) if failed else "all scenes within limits")
 
