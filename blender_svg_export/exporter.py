@@ -58,7 +58,8 @@ class Surface:
     normals: list = field(default_factory=list)  # per face, per corner, toward the camera
     tree: object = None
     seen: set = None  # ids of the faces the camera can see
-    reach: float = 0.0  # shadow rays start this far out, or a curve shades itself
+    reach: float = 0.0  # this close, a curve's own facets cast no shadow, or it speckles
+    own: object = None  # ray-casting tree of the curved object this is part of
 
 
 def build_camera(context, depsgraph):
@@ -135,11 +136,19 @@ def build_surfaces(camera, faces):
             surface.normals.append([-n if away else n for n in face.normals])
         polygons.append(polygon)
         entries.append((face, surface))
+    curved = {}  # owner -> its smooth-shaded faces
+    for face, surface in entries:
+        if surface.smooth:
+            curved.setdefault(surface.owner, []).append(face)
+    trees = {owner: face_tree(found) for owner, found in curved.items()}
     for surface in surfaces.values():
         if surface.smooth:
             surface.tree = face_tree(surface.faces)
+            surface.own = trees[surface.owner]
             points = np.array([p for f in surface.faces for p in f.points])
-            surface.reach = 0.03 * float(np.ptp(points, axis=0).max())
+            edge = np.median([(f.points[1] - f.points[0]).length for f in surface.faces])
+            # A detailed mesh needs far less leeway than its size would suggest.
+            surface.reach = float(min(0.03 * np.ptp(points, axis=0).max(), 2 * edge))
     return list(surfaces.values()), polygons, entries
 
 
@@ -183,8 +192,19 @@ def blocked(surface, light, tree, point, normal):
         direction, distance = ray.normalized(), ray.length - 1e-3
     if surface.smooth and direction.dot(Vector(normal)) <= TERMINATOR:
         return False  # facing away: already dark from its own shading
-    start = Vector(point) + Vector(normal) * 1e-4 + direction * surface.reach
-    return tree.ray_cast(start, direction, distance - surface.reach)[0] is not None
+    # A flat surface gathers faces up to a millimetre out of true: start clear of them.
+    start = Vector(point) + Vector(normal) * (1e-4 if surface.smooth else 2e-3)
+    travelled = 0.0
+    while True:
+        hit, _, _, step = tree.ray_cast(start, direction, distance - travelled)
+        if hit is None:
+            return False
+        travelled += step
+        # Anything else blocks however close it is: only the curve's own facets get leeway.
+        if travelled >= surface.reach or surface.own is None or surface.own.find_nearest(hit, 1e-5)[0] is None:
+            return True
+        start = hit + direction * 1e-5
+        travelled += 1e-5
 
 
 def face_tree(faces):
