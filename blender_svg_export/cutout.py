@@ -64,7 +64,7 @@ def rebuilt(group, points, triangles, material):
             corners = corners[::-1]
         keys = [frozenset((("cut", a), ("cut", b))) for a, b in zip(triangle, triangle[1:] + triangle[:1])]
         faces.append(Face(first.object_name, first.owner, material, corners, first.normal.copy(), keys,
-                          first.draws, first.casts))
+                          first.draws, first.casts, source=first.source))
     return faces
 
 
@@ -123,7 +123,7 @@ def trace_object(context, camera, instances, warnings):
     emission = black[..., :3][solid].sum(axis=0) / max(black[..., 3][solid].sum(), 1e-9)
     albedo = white[..., :3][solid].sum(axis=0) / weight - emission
     albedo = (albedo - material.sheen) / (1 - material.sheen)
-    cut = Material(material.name, np.clip(albedo, 0, 1), np.maximum(emission, 0), pictured=material.pictured)
+    cut = Material(material.name, np.clip(albedo, 0, 1), np.maximum(emission, 0), pictured=material.pictured, glows=material.glows)
 
     verts, triangles = geometry.arrangement(loops, [])
     if not triangles:

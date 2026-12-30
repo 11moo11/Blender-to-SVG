@@ -2,7 +2,7 @@
 
 bl_info = {
     "name": "SVG Light Export",
-    "version": (0, 9, 0),
+    "version": (0, 10, 0),
     "blender": (4, 2, 0),
     "location": "View3D > Sidebar > SVG Export",
     "description": "Camera view to layered SVG with gradient or solid lighting",
@@ -38,8 +38,8 @@ class SVGLE_Settings(bpy.types.PropertyGroup):
     fill: bpy.props.EnumProperty(name="Fill", items=FILL, default="GRADIENT")
     trace_pictures: bpy.props.BoolProperty(
         name="Trace textures", default=True,
-        description="Add a layer on top that traces textures and pictures into colour shapes. "
-                    "Hide it in Illustrator to get the flat colours back")
+        description="Add a layer on top that traces the detail of textures and pictures into shapes. "
+                    "It works over the colour and light layers; hide it for flat colours")
     colours: bpy.props.IntProperty(
         name="Colours", default=10, min=2, max=40,
         description="How many colours each textured object is traced in")

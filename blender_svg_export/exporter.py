@@ -7,7 +7,7 @@ import os
 import re
 import tempfile
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from xml.sax.saxutils import escape
 
 import bpy
@@ -950,6 +950,19 @@ def direct_linear(surface, lights, tree, points, normals, base):
     return base + surface.material.albedo * total
 
 
+def light_level(camera, surface, lights, tree, verts, most=40):
+    """The light falling on a surface where it is well lit, as linear RGB."""
+    cells = np.array(surface.cells)
+    centres = verts[cells].mean(axis=1)[::max(1, len(cells) // most)]
+    points, normals = locate(camera, surface, centres)
+    white = replace(surface, material=replace(surface.material, albedo=np.ones(3)))
+    total = direct_linear(white, lights, tree, points, normals, np.zeros(3))
+    lit = total[total.max(axis=1) > 0]
+    if not len(lit):
+        return np.ones(3)
+    return lit[np.argsort(lit @ gradient.LUMINANCE)[int(0.6 * (len(lit) - 1))]]
+
+
 def bounce_layers(scene, camera, visible, view, entries, lights, tree, verts, base_linear, solid=False):
     """(defs, svg lines) that add bounced light on top of the direct layers."""
     image = bounce.render(scene, min(bounce.RENDER_WIDTH, camera.width))
@@ -1159,7 +1172,7 @@ def build_svg(context, path, include_reference, lighting, solid, colours, copies
         verts = visible_cells(segments)
     # Slivers too thin to see would have nothing to sample.
     visible = [s for s in surfaces if region_area(verts, s.cells) >= MIN_REGION_AREA]
-    paint.apply(context, camera, visible, view, entries, warnings)
+    painted = paint.apply(context, camera, visible, verts, entries, tracing=colours > 0)
     planes_of = Counter(s.owner for s in visible)
     for surface in visible:
         surface.faceted = planes_of[surface.owner] > FACETED
@@ -1233,15 +1246,14 @@ def build_svg(context, path, include_reference, lighting, solid, colours, copies
         reference.append('<g id="BL-Reference" display="none"><image x="0" y="0" width="%d" height="%d" '
                          'xlink:href="data:image/png;base64,%s"/></g>' % (w, h, reference_image(scene)))
 
+    picture_defs, picture_lines = [], []
+    if painted is not None:
+        levels = {id(s): light_level(camera, s, lights, tree, verts) + ambient * openness[id(s)]
+                  for s in painted.surfaces}
+        picture_defs, picture_lines = picture.layer(
+            scene, camera, painted, levels, verts, colours, hex_color, path_data)
+
     for target, bounced in outputs:
-        picture_defs, picture_lines = [], []
-        if colours:
-            try:
-                picture_defs, picture_lines = picture.layer(
-                    scene, camera, visible, verts, colours, solid, bounced, "picture",
-                    hex_color, path_data, gradient_def)
-            except RuntimeError as error:
-                raise ExportError("Could not render the pictures to trace: %s" % error) from None
         out = ['<?xml version="1.0" encoding="UTF-8"?>',
                '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" '
                'version="1.1" width="%d" height="%d" viewBox="0 0 %d %d">' % (w, h, w, h),

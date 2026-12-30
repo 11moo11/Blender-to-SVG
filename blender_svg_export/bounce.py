@@ -25,12 +25,11 @@ SMOOTH = 200  # bounced light has no sharp bands, so its stops are smoothed hard
 PULL = 0.004  # how firmly the first gradient keeps the surface's hue
 
 
-def render(scene, width, reflected=True, samples=RENDER_SAMPLES):
+def render(scene, width):
     """Render as the scene is set up. Returns (height, width, 3) as displayed, top row first.
 
     The scene's own engine and light path settings are used, so the result has
-    as much bounce as the user sees in Blender's rendered view. Without
-    `reflected`, only light straight from the lamps is kept.
+    as much bounce as the user sees in Blender's rendered view.
     """
     settings = scene.render
     image_settings = settings.image_settings
@@ -49,11 +48,7 @@ def render(scene, width, reflected=True, samples=RENDER_SAMPLES):
         (settings, "dither_intensity", 0.0),
     ]
     if engine == "CYCLES":
-        changes += [(scene.cycles, "samples", samples), (scene.cycles, "use_denoising", True)]
-        if not reflected:
-            changes.append((scene.cycles, "max_bounces", 0))
-    elif not reflected and hasattr(scene.eevee, "use_raytracing"):
-        changes.append((scene.eevee, "use_raytracing", False))
+        changes += [(scene.cycles, "samples", RENDER_SAMPLES), (scene.cycles, "use_denoising", True)]
     if hasattr(image_settings, "media_type"):
         changes.append((image_settings, "media_type", "IMAGE"))
     changes += [

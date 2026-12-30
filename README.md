@@ -69,12 +69,13 @@ Keep the Illustrator document in **RGB** while working.
 
 Shadows are cut out of the light shapes, with hard edges.
 
-**Trace textures** (on by default) adds a `BL-Picture` group on top. Every
-textured object and picture is rendered as it looks, lighting included, sorted
-into the number of **Colours** you pick, and traced as shapes, with a gradient
-on those that shade off (Gradients fill). **Hide `BL-Picture` to get the flat
-colours and the separate lights back**: the traced colours have the lighting
-baked in, so switching a light off does not change them.
+**Trace textures** (on by default) adds a `BL-Picture` group on top, holding
+the detail of textures and pictures as shapes, in up to **Colours** shades per
+object. It works *with* the groups below, not instead of them: darker detail is
+set to Multiply (`BL-Texture-Darken`) and lighter detail to Color Dodge
+(`BL-Texture-Lighten`), so lighting, gradients, shadows and sharp edges still
+come from underneath. On their own these shapes look black and white or tinted;
+hide `BL-Picture` for flat colours.
 
 With **Solid** fill, a soft spotlight edge becomes a hard one, placed halfway
 across the soft rim, and a smooth object splits into a lit side and a shadow

@@ -1,74 +1,80 @@
-"""Textures and pictures traced into colour shapes, on a layer of their own.
+"""Textures and pictures traced into colour shapes that work with the other layers.
 
-Flat colours and light layers cannot show what is painted on a surface. Each
-textured object is rendered as it looks, lighting and all, sorted into a few
-colours, and each colour traced as a shape, with a gradient where it shades off.
-The layer sits on top; hiding it leaves the flat drawing underneath.
+The flat and light layers give each surface one paint colour, lit. These shapes
+hold only how the paint differs from that average: darker parts are multiplied
+over the drawing and lighter parts dodged onto it. Lighting, shadows and sharp
+edges all still come from the layers underneath.
 """
 
 import numpy as np
 
-from . import bounce, cutout, geometry, gradient
+from . import cutout, geometry
+from .scene import to_display
 
-LONG_SIDE = 1600  # the most pixels of render that are traced
-SAMPLES = 40  # denoised and sorted into a few colours, so it need not be clean
+LOW, HIGH = np.log(0.05), np.log(4.0)  # the darkest and lightest a shape may make its surface
 FEWEST = 30  # pixels below which an object is left to its flat colour
-SAME = 7 / 255  # colours closer than this are one colour
-SPECK = 30.0  # smallest island or hole, in pixels of the render
-TOLERANCE = 0.8  # how far an outline may stray, in pixels of the render
-MAX_POINTS = 20000  # per colour
-FIT_PIXELS = 1500  # per shape, for its gradient
+SAME = 5 / 255  # differences closer than this are one difference
+PLAIN = 0.05  # a shape changing the colour by less than this share does nothing
+SPECK = 20.0  # smallest island or hole, in pixels of the picture
+TOLERANCE = 0.7  # how far an outline may stray, in pixels of the picture
+MAX_POINTS = 20000  # per shape
 
 
-def render_width(scene, camera):
-    scale = min(1.0, LONG_SIDE / max(camera.width, camera.height))
-    return max(8, int(round(camera.width * scale)))
+def layer(scene, camera, paint, levels, verts, colours, hex_color, path_data):
+    """(defs, lines) for the picture layer, or two empty lists.
 
-
-def layer(scene, camera, surfaces, verts, colours, solid, bounced, prefix, hex_color, path_data, gradient_def):
-    """(defs, lines) for the picture layer, or two empty lists."""
-    groups = {}
-    for surface in surfaces:
-        if surface.material.pictured and surface.cells:
-            groups.setdefault((surface.owner, surface.material.name), []).append(surface)
-    if not groups:
+    `levels` gives, per surface, the light it is under where it is lit: the
+    differences are worked out as they will look there.
+    """
+    if paint is None:
         return [], []
-
-    image = bounce.render(scene, render_width(scene, camera), reflected=bounced, samples=SAMPLES)
-    height, width = image.shape[:2]
+    height, width = paint.labels.shape
     scale = np.array((camera.width / width, camera.height / height))
+    ratios = differences(scene, paint, levels)
 
-    defs, lines = [], []
+    groups = {}
+    for index, surface in enumerate(paint.surfaces):
+        if surface.material.pictured:
+            groups.setdefault((surface.owner, surface.material.name), []).append(index)
+
+    defs, darker, lighter = [], [], []
     for number, members in enumerate(groups.values()):
-        triangles = [t for surface in members for t in surface.cells]
-        mask = raster(verts[np.array(triangles)] / scale, width, height)
+        mask = np.isin(paint.labels, members) & (paint.alpha > 0.5)
         if mask.sum() < FEWEST:
             continue
-        clip = geometry.outline(verts, triangles)
+        clip = geometry.outline(verts, [t for i in members for t in paint.surfaces[i].cells])
         if not clip:
             continue
         rows, cols = np.nonzero(mask)
         top, left = max(rows.min() - 4, 0), max(cols.min() - 4, 0)
         window = (slice(top, rows.max() + 5), slice(left, cols.max() + 5))
-        shapes = trace(calm(image[window]), mask[window], colours, solid)
+        shapes = trace(ratios[window], mask[window], colours)
+        if not any(np.abs(ratio - 1).max() > PLAIN for _, ratio in shapes):
+            continue
 
-        name = "%s%d" % (prefix, number)
-        object_name = members[0].object_name
-        defs.append('<clipPath id="%s"><path clip-rule="evenodd" d="%s"/></clipPath>' % (name, path_data(clip)))
-        lines.append('<g id="BL-Picture-%s-%d" clip-path="url(#%s)">' % (safe(object_name), number, name))
-        for index, (loops, colour, fitted, stops) in enumerate(shapes):
-            fill = hex_color(colour)
-            if fitted is not None:
-                offset = np.array((left, top))
-                (kind, x1, y1, x2, y2), dark = fitted
-                start, end = (np.array((x1, y1)) + offset) * scale, (np.array((x2, y2)) + offset) * scale
-                gradient_name = "%sg%d" % (name, index)
-                defs.append(gradient_def(gradient_name, ((kind, *start, *end), dark), stops))
-                fill = "url(#%s)" % gradient_name
-            placed = [(loop + (left, top)) * scale for loop in loops] if loops else clip
-            lines.append('<path id="BL-Trace-%s-%d-%d" fill="%s" fill-rule="evenodd" d="%s"/>' % (
-                safe(object_name), number, index, fill, path_data(placed)))
-        lines.append("</g>")
+        name = safe(paint.surfaces[members[0]].object_name)
+        clip_id = "picture%d" % number
+        defs.append('<clipPath id="%s"><path clip-rule="evenodd" d="%s"/></clipPath>' % (clip_id, path_data(clip)))
+        paths = [path_data([(loop + (left, top)) * scale for loop in loops] if loops else clip)
+                 for loops, _ in shapes]
+        # Shapes run dark to light, so only the last ones have anything to dodge.
+        first = next((i for i, (_, ratio) in enumerate(shapes) if ratio.max() > 1 + PLAIN), len(shapes))
+        for target, title, start, fill in (
+                (darker, "Darken", 0, lambda r: np.minimum(r, 1)),
+                (lighter, "Lighten", first, lambda r: 1 - 1 / np.maximum(r, 1))):
+            if start == len(shapes):
+                continue
+            target.append('<g id="BL-Picture-%s-%s-%d" clip-path="url(#%s)">' % (title, name, number, clip_id))
+            for i in range(start, len(shapes)):
+                target.append('<path id="BL-Trace-%s-%s-%d-%d" fill="%s" fill-rule="evenodd" d="%s"/>' % (
+                    title, name, number, i, hex_color(fill(shapes[i][1])), paths[i]))
+            target.append("</g>")
+
+    lines = []
+    for title, mode, content in (("Darken", "multiply", darker), ("Lighten", "color-dodge", lighter)):
+        if content:
+            lines.append('<g id="BL-Texture-%s" style="mix-blend-mode:%s">' % (title, mode))
+            lines += content + ["</g>"]
     if lines:
         lines = ['<g id="BL-Picture">'] + lines + ["</g>"]
     return defs, lines
@@ -78,49 +84,34 @@ def safe(name):
     return "".join(c if c.isalnum() else "_" for c in name)
 
 
-def raster(corners, width, height):
-    """Which pixels lie in any of the (N, 3, 2) triangles."""
-    mask = np.zeros((height, width), dtype=bool)
-    for a, b, c in corners:
-        x0, y0 = np.floor(np.minimum(np.minimum(a, b), c) - 0.5).astype(int)
-        x1, y1 = np.ceil(np.maximum(np.maximum(a, b), c) - 0.5).astype(int)
-        x0, y0, x1, y1 = max(x0, 0), max(y0, 0), min(x1, width - 1), min(y1, height - 1)
-        if x1 < x0 or y1 < y0:
-            continue
-        x, y = np.arange(x0, x1 + 1) + 0.5, np.arange(y0, y1 + 1)[:, None] + 0.5
-        inside = True
-        for p, q in ((a, b), (b, c), (c, a)):
-            inside = inside & ((q[0] - p[0]) * (y - p[1]) - (q[1] - p[1]) * (x - p[0]) >= -1e-9)
-        if (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]) < 0:  # wound the other way
-            inside = True
-            for p, q in ((a, b), (b, c), (c, a)):
-                inside = inside & ((q[0] - p[0]) * (y - p[1]) - (q[1] - p[1]) * (x - p[0]) <= 1e-9)
-        mask[y0:y1 + 1, x0:x1 + 1] |= inside
-    return mask
-
-
-def calm(image):
-    """A 5x5 median: takes the grain out and leaves edges sharp."""
-    padded = np.pad(image.astype(np.float32), ((2, 2), (2, 2), (0, 0)), mode="edge")
-    result = np.empty(image.shape, np.float32)
-    for top in range(0, image.shape[0], 128):  # in strips, to spare memory
-        strip = padded[top:top + 132]
-        windows = np.lib.stride_tricks.sliding_window_view(strip, (5, 5), axis=(0, 1))
-        result[top:top + windows.shape[0]] = np.median(windows.reshape(windows.shape[:3] + (25,)), axis=3)
-    return result
+def differences(scene, paint, levels):
+    """Each pixel's colour over its surface's average colour, both as displayed."""
+    ratios = np.ones(paint.albedo.shape, np.float32)
+    used = paint.labels >= 0
+    if not used.any():
+        return ratios
+    which = paint.labels[used]
+    level = np.array([levels[id(s)] for s in paint.surfaces])
+    flat = np.array([s.material.albedo * level[i] + s.material.emission for i, s in enumerate(paint.surfaces)])
+    detailed = paint.albedo[used] * level[which] + (paint.glow[used] if paint.glow is not None
+                                                    else np.array([s.material.emission for s in paint.surfaces])[which])
+    shown = to_display(scene, np.vstack((flat, detailed)).astype(np.float32))
+    base, seen = shown[:len(flat)][which], shown[len(flat):]
+    ratios[used] = (seen + 0.004) / (base + 0.004)
+    return ratios
 
 
 def palette(pixels, colours):
-    """A few colours that stand for (N, 3) pixels, by k-means.
+    """A few values that stand for (N, 3) pixels in 0..1, by k-means.
 
-    Colours that cover little of the picture still count, so a small red hat is
+    Values that cover little of the picture still count, so a small red hat is
     not swallowed by a big sky.
     """
     bins, which, counts = np.unique((pixels * 31).round().astype(np.int16), axis=0,
                                     return_inverse=True, return_counts=True)
     sample = np.column_stack([np.bincount(which.ravel(), pixels[:, c]) for c in range(3)]) / counts[:, None]
     weights = counts ** 0.4
-    # Start with the commonest colour, then keep taking the one served worst.
+    # Start with the commonest, then keep taking the one served worst.
     centres = [sample[np.argmax(counts)]]
     worst = ((sample - centres[0]) ** 2).sum(axis=1)
     while len(centres) < min(colours, len(sample)):
@@ -140,47 +131,40 @@ def palette(pixels, colours):
     return np.array(kept)
 
 
-def trace(image, mask, colours, solid):
-    """Stacked shapes [(loops, colour, gradient or None, stops)], bottom first.
+def calm(image):
+    """A 3x3 median: takes the grain out and leaves edges sharp."""
+    padded = np.pad(image.astype(np.float32), ((1, 1), (1, 1), (0, 0)), mode="edge")
+    result = np.empty(image.shape, np.float32)
+    for top in range(0, image.shape[0], 128):  # in strips, to spare memory
+        strip = padded[top:top + 130]
+        windows = np.lib.stride_tricks.sliding_window_view(strip, (3, 3), axis=(0, 1))
+        result[top:top + windows.shape[0]] = np.median(windows.reshape(windows.shape[:3] + (9,)), axis=3)
+    return result
 
-    Each shape also covers everything drawn after it, so no gap can open between
-    neighbours. The bottom one covers the whole object (loops is None).
+
+def trace(ratios, mask, colours):
+    """Stacked shapes [(loops, ratio)], darkest first.
+
+    Each shape also covers every lighter one, so no gap can open between
+    neighbours. The first covers the whole object (loops is None).
     """
-    centres = palette(image[mask], colours)
-    distance = np.stack([((image - c) ** 2).sum(axis=2) for c in centres])
-    nearest = np.argmin(distance, axis=0)
-    # Smooth away speckle, and carry each colour a little past the object's edge.
-    support = np.stack([cutout.blur(((nearest == i) & mask).astype(np.float32), 1.0) for i in range(len(centres))])
+    values = calm((np.clip(np.log(ratios), LOW, HIGH) - LOW) / (HIGH - LOW))
+    centres = palette(values[mask], colours)
+    centres = centres[np.argsort(centres.sum(axis=1))]
+    nearest = np.argmin(np.stack([((values - c) ** 2).sum(axis=2) for c in centres]), axis=0)
+    # Smooth away speckle, and carry each shape a little past the object's edge.
+    support = np.stack([cutout.blur(((nearest == i) & mask).astype(np.float32), 0.8) for i in range(len(centres))])
     winner = np.where(support.max(axis=0) > 0.02, np.argmax(support, axis=0), -1)
 
-    areas = np.bincount(winner[mask & (winner >= 0)], minlength=len(centres))
-    order = [i for i in np.argsort(-areas) if areas[i] > 0]
+    used = [i for i in range(len(centres)) if (winner[mask] == i).any()]
     shapes = []
-    for position, index in enumerate(order):
-        own = mask & (winner == index)
-        if position == 0:
-            loops = None
-        else:
-            covered = np.isin(winner, order[position:])
-            field = cutout.blur(covered.astype(np.float32), 0.7)
+    for position, index in enumerate(used):
+        loops = None
+        if position:
+            field = cutout.blur(np.isin(winner, used[position:]).astype(np.float32), 0.6)
             loops = cutout.outlines(field, TOLERANCE, SPECK, MAX_POINTS)
             if not loops:
                 continue
-        rows, cols = np.nonzero(own)
-        step = max(1, len(rows) // FIT_PIXELS)
-        rows, cols = rows[::step], cols[::step]
-        values = image[rows, cols]
-        colour = values.mean(axis=0)
-        fitted = stops = None
-        spread = float(((values - colour) ** 2).mean())
-        if not solid and len(rows) >= FEWEST and spread > (3 / 255) ** 2:
-            samples = np.column_stack((cols + 0.5, rows + 0.5))
-            weights = np.ones(len(rows))
-            fitted, error = gradient.fit_linear(samples, values @ gradient.LUMINANCE, weights, smooth=50)
-            # Only worth a gradient if the shading really runs one way.
-            if error < 0.6 * float(np.var(values @ gradient.LUMINANCE)):
-                stops = gradient.stops_for(fitted, samples, values, weights, smooth=50)
-            else:
-                fitted = None
-        shapes.append((loops, colour, fitted, stops))
+        own = values[mask & (winner == index)].mean(axis=0)
+        shapes.append((loops, np.exp(own * (HIGH - LOW) + LOW)))
     return shapes
