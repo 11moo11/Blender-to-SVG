@@ -14,6 +14,10 @@ of it.
 
 ## Testing
 
+Keep it quick: the owner finds long test runs waste time. Check what the change
+touches, on the newest Blender only. Run the full suite, or an older Blender,
+only for changes to the core export or when asked.
+
 - `python tests/run_test.py <folder>` compares an export with a Blender render.
 - `python tests/test_updater.py` checks the updater.
 
