@@ -1084,7 +1084,7 @@ def reference_light(camera, surfaces, lights, tree, verts, ambient, openness, co
 
 
 def bounce_layers(scene, camera, visible, view, entries, lights, tree, verts, base_linear, solid=False,
-                  divisor=None):
+                  divisor=None, painted=None):
     """(defs, svg lines) that add bounced light on top of the direct layers."""
     image = bounce.render(scene, min(bounce.RENDER_WIDTH, camera.width))
     height, width = image.shape[:2]
@@ -1102,11 +1102,13 @@ def bounce_layers(scene, camera, visible, view, entries, lights, tree, verts, ba
             linear[mask] = direct_linear(surface, lights, tree, points, normals, base_linear(surface))
     under = to_display(scene, linear.reshape(-1, 3).astype(np.float32)).reshape(height, width, 3)
     if divisor is not None:  # both as shares of each surface's paint colour
+        # The render is measured against the paint really there, which in a
+        # nearly black channel is darker than the one light was worked out on.
         image = image.copy()
         for number, surface in enumerate(visible):
             mask = ids == number
             under[mask] = np.clip(under[mask] / divisor[id(surface)], 0, 1)
-            image[mask] = np.clip(image[mask] / divisor[id(surface)], 0, 1)
+            image[mask] = np.clip(image[mask] / np.maximum(painted[id(surface)], 1 / 255), 0, 1)
     smooth = bounce.smooth_pixels(under, ids)
 
     defs, groups = [], {"Bounced": [], "Bounced_detail": []}
@@ -1378,7 +1380,8 @@ def build_svg(context, path, include_reference, lighting, solid, colours, copies
                          "Turn it on in Render properties and export again")
         try:
             bounce_defs, bounce_lines = bounce_layers(
-                scene, camera, visible, view, entries, lights, tree, verts, base_linear, solid, divisor)
+                scene, camera, visible, view, entries, lights, tree, verts, base_linear, solid, divisor,
+                paint_colors)
         except RuntimeError as error:
             raise ExportError("Could not render the bounced light: %s" % error) from None
 
