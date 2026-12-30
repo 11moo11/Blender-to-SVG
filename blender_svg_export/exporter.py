@@ -569,7 +569,25 @@ def sky_openness(surface, verts, camera, tree, rays=96):
     return open_rays / (len(world) * rays)
 
 
-def lit_cells(surface, light, tree, centres, points, normals, ignore_cone=False, solid=False):
+def sunward(camera, surface, light, verts, points, normals):
+    """Where to test each cell of a curve for shadow: somewhere its light can fall.
+
+    A cell whose centre faces away may still catch the lamp towards one corner,
+    and unless that corner is tested it shows as a fleck of light inside a shadow.
+    """
+    away = np.nonzero(np.sum(towards(light, points) * normals, axis=1) <= 0)[0]
+    if not len(away):
+        return points, normals
+    corners = verts[np.array([surface.cells[i] for i in away])]
+    inner = (0.7 * corners + 0.1 * corners.sum(axis=1, keepdims=True)).reshape(-1, 2)  # just inside each corner
+    found, facing = locate(camera, surface, inner)
+    best = np.sum(towards(light, found) * facing, axis=1).reshape(-1, 3).argmax(axis=1) + 3 * np.arange(len(away))
+    points, normals = points.copy(), normals.copy()
+    points[away], normals[away] = found[best], facing[best]
+    return points, normals
+
+
+def lit_cells(surface, light, tree, points, normals, ignore_cone=False, solid=False, tested=None):
     """Which of a surface's visible cells this light reaches.
 
     A curved surface keeps its dark side, which the gradient shades; only cast
@@ -583,7 +601,7 @@ def lit_cells(surface, light, tree, centres, points, normals, ignore_cone=False,
     if surface.smooth and not lit.any():
         return []
     result = []
-    for cell, point, normal, reached in zip(surface.cells, points, normals, lit):
+    for cell, point, normal, reached in zip(surface.cells, *(tested or (points, normals)), lit):
         if not (reached or shaded):
             continue
         if light.shadows and tree is not None and blocked(surface, light, tree, point, normal):
@@ -776,13 +794,16 @@ def plan_layers(camera, surfaces, lights, tree, verts, base_linear, solid=False)
         number_of = {cell: i for i, cell in enumerate(surface.cells)}
         whole = surface_grid(camera, surface, verts) if surface.smooth and not solid else None
         for light in lights:
-            cells = lit_cells(surface, light, tree, centres, points, normals, solid=solid)
+            tested = None
+            if whole is not None and light.shadows and tree is not None:
+                tested = sunward(camera, surface, light, verts, points, normals)
+            cells = lit_cells(surface, light, tree, points, normals, solid=solid, tested=tested)
             if not cells or not region_loops(verts, cells):
                 continue
             rim = None if surface.smooth or solid else cone_ellipse(camera, light, surface)
             if rim is not None:
                 # The cone gradient fades the light out, so the shape only needs the shadows.
-                reached = set(lit_cells(surface, light, tree, centres, points, normals, ignore_cone=True))
+                reached = set(lit_cells(surface, light, tree, points, normals, ignore_cone=True))
                 inside = cone(light, points) > 0
                 cells = [c for i, c in enumerate(surface.cells) if c in reached or not inside[i]]
             samples, weights, owners = sample_region(verts, cells)
