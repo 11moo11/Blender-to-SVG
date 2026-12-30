@@ -58,8 +58,7 @@ class Surface:
     normals: list = field(default_factory=list)  # per face, per corner, toward the camera
     tree: object = None
     seen: set = None  # ids of the faces the camera can see
-    reach: float = 0.0  # this close, a curve's own facets cast no shadow, or it speckles
-    own: object = None  # ray-casting tree of the curved object this is part of
+    reach: float = 0.0  # how far off a curve rays towards the sky start
 
 
 def build_camera(context, depsgraph):
@@ -136,18 +135,11 @@ def build_surfaces(camera, faces):
             surface.normals.append([-n if away else n for n in face.normals])
         polygons.append(polygon)
         entries.append((face, surface))
-    curved = {}  # owner -> its smooth-shaded faces
-    for face, surface in entries:
-        if surface.smooth:
-            curved.setdefault(surface.owner, []).append(face)
-    trees = {owner: face_tree(found) for owner, found in curved.items()}
     for surface in surfaces.values():
         if surface.smooth:
             surface.tree = face_tree(surface.faces)
-            surface.own = trees[surface.owner]
             points = np.array([p for f in surface.faces for p in f.points])
             edge = np.median([(f.points[1] - f.points[0]).length for f in surface.faces])
-            # A detailed mesh needs far less leeway than its size would suggest.
             surface.reach = float(min(0.03 * np.ptp(points, axis=0).max(), 2 * edge))
     return list(surfaces.values()), polygons, entries
 
@@ -183,28 +175,37 @@ def locate(camera, surface, pixels):
     return points, normals
 
 
+def on_curve(surface, point):
+    """A point on a facet, raised onto the curve the facet stands for.
+
+    This is how Cycles stops a smooth shape shading itself. Shadow rays can then
+    count everything they hit, however close.
+    """
+    _, _, index, _ = surface.tree.find_nearest(point)
+    corners = surface.faces[index].points
+    weights = barycentric_transform(point, *corners, Vector((1, 0, 0)), Vector((0, 1, 0)), Vector((0, 0, 1)))
+    raised = point.copy()
+    for weight, corner, normal in zip(weights, corners, surface.normals[index]):
+        raised += normal * (min(max(weight, 0), 1) * max((corner - point).dot(normal), 0))
+    return raised
+
+
 def blocked(surface, light, tree, point, normal):
     """Whether something stands between a surface point and a light."""
+    point = Vector(point)
     if light.kind == "SUN":
         direction, distance = -light.direction, 1e9
     else:
-        ray = light.position - Vector(point)
+        ray = light.position - point
         direction, distance = ray.normalized(), ray.length - 1e-3
-    if surface.smooth and direction.dot(Vector(normal)) <= TERMINATOR:
-        return False  # facing away: already dark from its own shading
-    # A flat surface gathers faces up to a millimetre out of true: start clear of them.
-    start = Vector(point) + Vector(normal) * (1e-4 if surface.smooth else 2e-3)
-    travelled = 0.0
-    while True:
-        hit, _, _, step = tree.ray_cast(start, direction, distance - travelled)
-        if hit is None:
-            return False
-        travelled += step
-        # Anything else blocks however close it is: only the curve's own facets get leeway.
-        if travelled >= surface.reach or surface.own is None or surface.own.find_nearest(hit, 1e-5)[0] is None:
-            return True
-        start = hit + direction * 1e-5
-        travelled += 1e-5
+    if surface.smooth:
+        if direction.dot(Vector(normal)) <= 0:
+            return False  # facing away: already dark from its own shading
+        start = on_curve(surface, point) + Vector(normal) * 1e-4
+    else:
+        # A flat surface gathers faces up to a millimetre out of true: start clear of them.
+        start = point + Vector(normal) * 2e-3
+    return tree.ray_cast(start, direction, distance)[0] is not None
 
 
 def face_tree(faces):
