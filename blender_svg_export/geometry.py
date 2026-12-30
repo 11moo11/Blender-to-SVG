@@ -250,3 +250,22 @@ def inside(points, loops):
         where = a[:, 0] + (y - a[:, 1]) / height * (b[:, 0] - a[:, 0])
         result ^= (np.sum(crosses & (x < where), axis=1) % 2).astype(bool)
     return result
+
+
+def raster(corners, width, height):
+    """For each pixel, which of the (N, 3, 2) triangles holds its centre, or -1."""
+    labels = np.full((height, width), -1, dtype=np.int64)
+    for number, (a, b, c) in enumerate(corners):
+        x0, y0 = np.floor(np.minimum(np.minimum(a, b), c) - 0.5).astype(int)
+        x1, y1 = np.ceil(np.maximum(np.maximum(a, b), c) - 0.5).astype(int)
+        x0, y0, x1, y1 = max(x0, 0), max(y0, 0), min(x1, width - 1), min(y1, height - 1)
+        if x1 < x0 or y1 < y0:
+            continue
+        if (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]) < 0:
+            b, c = c, b
+        x, y = np.arange(x0, x1 + 1) + 0.5, np.arange(y0, y1 + 1)[:, None] + 0.5
+        inside = True
+        for p, q in ((a, b), (b, c), (c, a)):
+            inside = inside & ((q[0] - p[0]) * (y - p[1]) - (q[1] - p[1]) * (x - p[0]) >= -1e-9)
+        labels[y0:y1 + 1, x0:x1 + 1][inside] = number
+    return labels

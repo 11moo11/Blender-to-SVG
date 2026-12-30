@@ -64,7 +64,7 @@ Keep the Illustrator document in **RGB** while working.
 | `BL-Shapes` | Every visible surface in its unlit colour, plus the background. A smooth-shaded object is one shape |
 | `BL-Light-<name>` | One group per light, set to Screen. Hide it to turn the light off |
 | `BL-Spot-…` (inside a spotlight) | A clipping group: the falloff gradient, with the cone edge gradient set to Multiply above it |
-| `BL-Detail-…` (on smooth-shaded objects) | Extra gradients set to Screen, building up the shading a single gradient cannot |
+| `BL-Form-…` (on smooth-shaded objects) | Where one gradient cannot follow the form: nested flat bands (`BL-Band-…`) that wrap around it, clipped to the object |
 | `BL-Light-Bounced`, `BL-Light-Bounced_detail` | Bounced version only, set to Screen. Lower their opacity for less bounce |
 
 Shadows are cut out of the light shapes, with hard edges.

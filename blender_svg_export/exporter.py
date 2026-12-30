@@ -25,10 +25,12 @@ SMALL_AREA = 2500  # square pixels; smaller regions get a quicker fit
 FLAT_SMALL = 5 / 255  # colour change treated as flat in a small region
 FLAT_LARGE = 1.5 / 255
 FACETED = 8  # an object with more visible planes than this is a curved or detailed model
-CURVE_DETAIL = 12 / 255  # light a curved surface must still lack to get another gradient
+FORM_TOLERANCE = 7 / 255  # how far one gradient may stray on a curve before contours are drawn
+BAND_STEP = 4 / 255  # change in light from one contour to the next
+MOST_BANDS = 40
+FORM_PIXELS = 60000  # the finest grid the light on one curve is worked out on
 TERMINATOR = 0.12  # a curve facing a lamp less than this counts as its shadow side
 SMOOTH_STOPS = 8.0  # stop smoothing for a single gradient on a curve
-CURVE_GRADIENTS = 6  # most gradients for one lamp on one curved surface
 
 
 LUMINANCE = np.array((0.2126, 0.7152, 0.0722))
@@ -697,6 +699,41 @@ class Layer:
     weights: np.ndarray
     mask: np.ndarray  # spotlight cone per sample, or None
     rim: tuple  # ellipse where the cone fades out, or None
+    grid: object = None  # a curved surface's light, pixel by pixel
+
+
+@dataclass
+class Grid:
+    """Pixels spread over a curved surface, to draw contours of its light."""
+    origin: np.ndarray  # screen position of the grid's corner
+    step: float  # screen pixels per grid pixel
+    shape: tuple  # (rows, columns)
+    rows: np.ndarray
+    cols: np.ndarray
+    cells: np.ndarray  # which of the surface's cells each pixel is in
+    points: np.ndarray
+    normals: np.ndarray
+
+
+def surface_grid(camera, surface, verts):
+    corners = verts[np.array(surface.cells)]
+    low, high = corners.min(axis=(0, 1)), corners.max(axis=(0, 1))
+    step = max(1.5, math.sqrt(region_area(verts, surface.cells) / FORM_PIXELS))
+    low, high = low - 4 * step, high + 4 * step  # room for contours to run past the outline
+    width, height = (np.ceil((high - low) / step).astype(int) + 1).tolist()
+    cells = geometry.raster((corners - low) / step, width, height)
+    rows, cols = np.nonzero(cells >= 0)
+    if not len(rows):
+        return None
+    points, normals = locate(camera, surface, low + (np.column_stack((cols, rows)) + 0.5) * step)
+    return Grid(low, step, (height, width), rows, cols, cells[rows, cols], points, normals)
+
+
+def only(grid, numbers):
+    """The part of a grid lying in the numbered cells."""
+    keep = np.isin(grid.cells, numbers)
+    return replace(grid, rows=grid.rows[keep], cols=grid.cols[keep], cells=grid.cells[keep],
+                   points=grid.points[keep], normals=grid.normals[keep])
 
 
 def plan_layers(camera, surfaces, lights, tree, verts, base_linear, solid=False):
@@ -714,6 +751,7 @@ def plan_layers(camera, surfaces, lights, tree, verts, base_linear, solid=False)
         points, normals = locate(camera, surface, centres)
         earlier = []  # (light, set of lit cell numbers)
         number_of = {cell: i for i, cell in enumerate(surface.cells)}
+        whole = surface_grid(camera, surface, verts) if surface.smooth and not solid else None
         for light in lights:
             cells = lit_cells(surface, light, tree, centres, points, normals, solid=solid)
             if not cells or not region_loops(verts, cells):
@@ -753,20 +791,19 @@ def plan_layers(camera, surfaces, lights, tree, verts, base_linear, solid=False)
             full = under + np.outer(plain, albedo * light.color)
             coned = under + np.outer(plain * (1 if mask is None else mask), albedo * light.color)
             batch.extend((under, full, coned))
-            layers.append(Layer(light, surface, cells, samples, weights, mask, rim))
+            grid = None
+            if whole is not None:
+                grid = only(whole, [number_of[c] for c in cells])
+                below = np.zeros((len(grid.rows), 3))
+                for other, lit in earlier:
+                    seen = np.isin(grid.cells, lit)
+                    below += np.outer(brightness(other, grid.normals, grid.points) * seen, other.color)
+                floor = base_linear(surface) + albedo * below
+                value = brightness(light, grid.normals, grid.points)
+                batch.extend((floor, floor + np.outer(value, albedo * light.color)))
+            layers.append(Layer(light, surface, cells, samples, weights, mask, rim, grid))
             earlier.append((light, [number_of[c] for c in cells]))
     return layers, batch
-
-
-def blob_guesses(samples, values, weights):
-    """Starting circles for a local patch of light, around where it is wanted most."""
-    centre = (samples * weights[:, None]).sum(axis=0) / weights.sum()
-    extent = float(np.hypot(*(samples - centre).T).max()) or 1.0
-    peak = samples[int(np.argmax(values * np.sqrt(weights)))]
-    guesses = [(centre[0], centre[1], extent, extent, 0.0, None)]
-    for share in (0.2, 0.45):
-        guesses.append((peak[0], peak[1], extent * share, extent * share, 0.0, None))
-    return guesses + fit_guesses(samples, values, weights)
 
 
 def fit_shape(surface, samples, values, weights, guesses, rim=None, quick=False, under=1.0, smooth=1.0):
@@ -808,8 +845,6 @@ def draw_layer(number, layer, under, full, coned, camera, verts, defs):
         return None
     area = region_area(verts, layer.cells)
     quick = area < SMALL_AREA
-    if layer.surface.smooth and layer.mask is None:
-        return draw_curved(number, layer, under, colors, area, camera, verts, defs)
     mask, rim = layer.mask, None
     if mask is not None and quick:
         # A small facet gets one gradient with the cone built in: simpler to edit.
@@ -865,57 +900,94 @@ def draw_layer(number, layer, under, full, coned, camera, verts, defs):
                 label, clip_name, label, box, fill, label, box, mask_name))
 
 
-def draw_curved(number, layer, below, colors, area, camera, verts, defs):
-    """Light on a smooth surface: a gradient, plus local ones where that is not enough."""
-    samples = layer.samples
-    # Screen blending hides light added over bright paint, so it matters less there.
-    seen = np.maximum(1 - below, 0) ** 2 + 0.002
-    weights = layer.weights * seen.mean(axis=1)
-    channel_weights = layer.weights[:, None] * seen
-    shape = path_data(region_loops(verts, layer.cells))
+def draw_form(number, layer, under, over, floor, shaded, camera, verts, defs):
+    """Light on a smooth surface.
+
+    One gradient where that is true to the form, so it stays easy to edit;
+    otherwise contour bands, which wrap around whatever the shape does.
+    """
+    grid = layer.grid
+    if not len(grid.rows):
+        return None
+    colors = screen_layer(floor, shaded)
+    level = colors @ LUMINANCE
+    if level.max() < 1 / 512:
+        return None
+    loops = region_loops(verts, layer.cells)
+    shape = path_data(loops)
     label = svg_id(layer.light.name, layer.surface.object_name, number)
-    big = area > bounce.BIG * camera.width * camera.height
-    passes = CURVE_GRADIENTS if big else 2 if area >= SMALL_AREA else 1
-    remaining, total, elements = colors, np.zeros_like(colors), []
-    for n in range(passes):
-        level = remaining @ LUMINANCE
-        lacking = level * (1 - total @ LUMINANCE) * (1 - below @ LUMINANCE)
-        if n and np.percentile(lacking, 97) < CURVE_DETAIL:
-            break
-        if np.ptp(remaining, axis=0).max() <= FLAT_LARGE or level.max() < 1 / 512:
-            if n:
-                break
-            drawn = np.tile((remaining * channel_weights).sum(axis=0) / channel_weights.sum(axis=0), (len(samples), 1))
-            fill = hex_color(drawn[0])
-        else:
-            top = max(float(np.percentile(level[seen.mean(axis=1) > 0.01], 99.5)) if (seen.mean(axis=1) > 0.01).any()
-                      else float(level.max()), 1e-3)
-            target = np.clip(level / top, 0, 1)
-            tint = (channel_weights * remaining * level[:, None]).sum(axis=0) / np.maximum(
-                (channel_weights * level[:, None] ** 2).sum(axis=0), 1e-12)
-            # Fall short where another gradient can follow, since light only adds.
-            under = 4.0 if n < passes - 1 else 1.0
-            if n:
-                fitted = gradient.fit(samples, target, weights, blob_guesses(samples, target, weights),
-                                      under=under, local=True)
-            else:
-                guesses = bounce.guesses_for(samples, weights, [], fit_guesses(samples, target, weights))
-                fitted = fit_shape(layer.surface, samples, target, weights, guesses,
-                                   quick=area < SMALL_AREA, under=under)
-            # Extra gradients only add brightness, so none can bring in a stray hue.
-            stops = gradient.tinted_stops(fitted, samples, remaining, channel_weights, tint,
-                                          10.0 if n else 0.002, under)
-            offsets = gradient.offsets_at(fitted[0], samples)
+    positions = grid.origin + (np.column_stack((grid.cols, grid.rows)) + 0.5) * grid.step
+
+    fill, drawn = None, None
+    if np.ptp(colors, axis=0).max() <= FLAT_LARGE:
+        fill = hex_color(colors.mean(axis=0))
+    else:
+        # Try one gradient, fitted to the sparser samples and judged on the grid.
+        samples, weights = layer.samples, layer.weights
+        sparse = screen_layer(under, over)
+        brightest = sparse @ LUMINANCE
+        if brightest.max() >= 1 / 512:
+            seen = np.maximum(1 - under, 0) ** 2 + 0.002
+            weights = weights * seen.mean(axis=1)
+            target = brightest / brightest.max()
+            quick = region_area(verts, layer.cells) < SMALL_AREA
+            guesses = bounce.guesses_for(samples, weights, [], fit_guesses(samples, target, weights))
+            fitted = fit_shape(layer.surface, samples, target, weights, guesses, quick=quick)
+            stops = gradient.stops_for(fitted, samples, sparse, weights)
+            offsets = gradient.offsets_at(fitted[0], positions)
             drawn = np.column_stack([np.interp(offsets, gradient.OFFSETS, c) for c in stops.T])
-            name = svg_id("BL", "Grad", number, n)
-            defs.append(gradient_def(name, fitted, stops))
-            fill = "url(#%s)" % name
-        elements.append('<path id="BL-%s-%s" fill="%s" fill-rule="evenodd" d="%s"%s/>' % (
-            "Detail" if n else "Lit", svg_id(label, n) if n else label, fill, shape,
-            ' style="mix-blend-mode:screen"' if n else ""))
-        total = 1 - (1 - total) * (1 - drawn)
-        remaining = screen_layer(total, colors)
-    return "".join(elements)
+            stray = (np.abs(drawn - colors) * (1 - floor)).max(axis=1)
+            if np.percentile(stray, 92) <= FORM_TOLERANCE:
+                name = svg_id("BL", "Grad", number)
+                defs.append(gradient_def(name, fitted, stops))
+                fill = "url(#%s)" % name
+    if fill is not None:
+        return '<path id="BL-Lit-%s" fill="%s" fill-rule="evenodd" d="%s"%s/>' % (
+            label, fill, shape, seam_stroke(layer.surface, fill))
+
+    bands = contour_bands(grid, colors, level)
+    clip_name = svg_id("BL", "Clip", number)
+    # Grown slightly, so neighbouring surfaces leave no hairline between them.
+    grown = path_data([geometry.grow(loop, 0.5) for loop in loops])
+    defs.append('<clipPath id="%s"><path clip-rule="evenodd" d="%s"/></clipPath>' % (clip_name, grown))
+    elements = ['<g id="BL-Form-%s" clip-path="url(#%s)">' % (label, clip_name),
+                '<path id="BL-Lit-%s" fill="%s" fill-rule="evenodd" d="%s"/>' % (label, hex_color(bands[0][1]),
+                    # Past the clip, so the edge is smoothed once and not twice.
+                    path_data([geometry.grow(loop, 2.0) for loop in loops]))]
+    for step, (outlines, colour) in enumerate(bands[1:], 1):
+        elements.append('<path id="BL-Band-%s-%d" fill="%s" fill-rule="evenodd" d="%s"/>' % (
+            label, step, hex_color(colour), path_data(outlines)))
+    return "".join(elements) + "</g>"
+
+
+def contour_bands(grid, colors, level):
+    """Nested shapes [(loops, colour)] of rising light; the first is everything."""
+    low, high = float(level.min()), float(level.max())
+    count = int(min(max(math.ceil((high - low) / BAND_STEP), 3), MOST_BANDS))
+    field, known = np.zeros(grid.shape), np.zeros(grid.shape)
+    field[grid.rows, grid.cols], known[grid.rows, grid.cols] = level, 1
+    # Smooth away the facets, and carry the light a little past the edges.
+    spread = cutout.blur(known, 1.2)
+    field = np.where(spread > 1e-3, cutout.blur(field, 1.2) / np.maximum(spread, 1e-3), low - 1)
+    smoothed = field[grid.rows, grid.cols]
+    edges = low + (high - low) * np.arange(count + 1) / count
+    which = np.clip(np.searchsorted(edges, smoothed, side="right") - 1, 0, count - 1)
+
+    bands = [(None, colors[which == 0].mean(axis=0) if (which == 0).any() else colors[np.argmin(level)])]
+    for step in range(1, count):
+        own = which == step
+        if not own.any():
+            continue
+        loops = []
+        for loop in cutout.contours(np.pad(field, 1, constant_values=low - 1), edges[step]):
+            if abs(geometry.signed_area(loop)) < 6:
+                continue
+            simple = cutout.reduce_loop(loop, 0.5)
+            if len(simple) >= 3:
+                loops.append(grid.origin + (simple - 0.5) * grid.step)
+        if loops:
+            bands.append((loops, colors[own].mean(axis=0)))
+    return bands
 
 
 def seam_stroke(surface, fill):
@@ -1204,7 +1276,12 @@ def build_svg(context, path, include_reference, lighting, solid, colours, copies
         count = len(layer.samples)
         under, full, coned = (display[cursor + k * count:cursor + (k + 1) * count] for k in range(3))
         cursor += 3 * count
-        if solid:
+        if layer.grid is not None:
+            size = len(layer.grid.rows)
+            floor, shaded = display[cursor:cursor + size], display[cursor + size:cursor + 2 * size]
+            cursor += 2 * size
+            element = draw_form(number, layer, under, coned, floor, shaded, camera, verts, defs)
+        elif solid:
             element = draw_solid(number, layer, under, full, verts)
         else:
             element = draw_layer(number, layer, under, full, coned, camera, verts, defs)

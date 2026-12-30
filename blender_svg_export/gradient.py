@@ -133,7 +133,7 @@ def _start(cx, cy, a, b, angle, focus):
     return np.array([cx, cy, np.log(a), np.log(b), angle, u, v])
 
 
-def fit(samples, values, weights, guesses, rim=None, quick=False, under=1.0, smooth=1.0, local=False):
+def fit(samples, values, weights, guesses, rim=None, quick=False, under=1.0, smooth=1.0):
     """samples (N,2) pixels, values 0..1, guesses: [(cx, cy, a, b, angle, focus_xy)].
 
     `rim` is the ellipse where the light ends (a soft spotlight), if known.
@@ -153,7 +153,7 @@ def fit(samples, values, weights, guesses, rim=None, quick=False, under=1.0, smo
         over = np.interp(t, OFFSETS, stops) > values
         return solve_stops(t, values, np.where(over, weights * under, weights), dark, smooth)[1]
 
-    dark = local  # a local patch of light fades to nothing at its rim
+    dark = False  # True holds the outer stop at black
 
     starts = []
     for cx, cy, a, b, angle, focus in guesses:
@@ -175,7 +175,7 @@ def fit(samples, values, weights, guesses, rim=None, quick=False, under=1.0, smo
         params, value = refine(start)
         if value < best_score:
             best, best_score = params, value
-    best_dark = local
+    best_dark = False
 
     if rim is not None:
         dark = True

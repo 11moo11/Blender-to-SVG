@@ -12,6 +12,7 @@ from dataclasses import dataclass, replace
 import bpy
 import numpy as np
 
+from . import geometry
 from .scene import COLOUR_INPUTS
 from .studio import Studio
 
@@ -54,7 +55,7 @@ def apply(context, camera, surfaces, verts, entries, tracing):
     labels = np.full((height, width), -1)
     for index, surface in enumerate(wanted):
         if surface.cells:
-            labels[raster(verts[np.array(surface.cells)] * scale, width, height)] = index
+            labels[geometry.raster(verts[np.array(surface.cells)] * scale, width, height) >= 0] = index
 
     colours = averages(pictures, labels, len(wanted))
     spread = {}  # the same material's colour, for surfaces too small to cover a pixel
@@ -177,25 +178,6 @@ def swap(tree, node, glow):
     for link in list(node.outputs[0].links):
         tree.links.new(result.outputs[0], link.to_socket)
     tree.nodes.remove(node)
-
-
-def raster(corners, width, height):
-    """Which pixels lie in any of the (N, 3, 2) triangles."""
-    mask = np.zeros((height, width), dtype=bool)
-    for a, b, c in corners:
-        x0, y0 = np.floor(np.minimum(np.minimum(a, b), c) - 0.5).astype(int)
-        x1, y1 = np.ceil(np.maximum(np.maximum(a, b), c) - 0.5).astype(int)
-        x0, y0, x1, y1 = max(x0, 0), max(y0, 0), min(x1, width - 1), min(y1, height - 1)
-        if x1 < x0 or y1 < y0:
-            continue
-        if (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]) < 0:
-            b, c = c, b
-        x, y = np.arange(x0, x1 + 1) + 0.5, np.arange(y0, y1 + 1)[:, None] + 0.5
-        inside = True
-        for p, q in ((a, b), (b, c), (c, a)):
-            inside = inside & ((q[0] - p[0]) * (y - p[1]) - (q[1] - p[1]) * (x - p[0]) >= -1e-9)
-        mask[y0:y1 + 1, x0:x1 + 1] |= inside
-    return mask
 
 
 def averages(pictures, found, count):
