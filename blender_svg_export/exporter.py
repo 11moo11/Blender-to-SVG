@@ -1057,28 +1057,29 @@ def light_level(camera, surface, lights, tree, verts, most=40):
     return lit[np.argsort(lit @ gradient.LUMINANCE)[int(0.6 * (len(lit) - 1))]]
 
 
-def reference_light(camera, surfaces, lights, tree, verts, ambient, openness, most=200):
-    """One brightness that stands for "fully lit" across the frame."""
-    levels, weights = [], []
-    for surface in surfaces:
-        corners = verts[np.array(surface.cells)]
-        ab, ac = corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]
-        areas = 0.5 * np.abs(ab[:, 0] * ac[:, 1] - ab[:, 1] * ac[:, 0])
-        picked = slice(None, None, max(1, len(corners) // most))
-        centres, share = corners.mean(axis=1)[picked], areas[picked]
-        if not surface.material.albedo.any() or not share.sum():
+def reference_light(camera, surfaces, lights, tree, verts, ambient, openness, count=4000):
+    """One brightness that stands for "fully lit" across the frame.
+
+    It is measured on an even grid of screen points, so it comes out the same
+    however the frame happens to have been cut into triangles.
+    """
+    step = math.sqrt(camera.width * camera.height / count)
+    width, height = int(camera.width / step), int(camera.height / step)
+    labels = np.full((height, width), -1)
+    for index, surface in enumerate(surfaces):
+        labels[geometry.raster(verts[np.array(surface.cells)] / step, width, height) >= 0] = index
+    levels = []
+    for index, surface in enumerate(surfaces):
+        rows, cols = np.nonzero(labels == index)
+        if not len(rows) or not surface.material.albedo.any():
             continue
-        points, normals = locate(camera, surface, centres)
+        points, normals = locate(camera, surface, (np.column_stack((cols, rows)) + 0.5) * step)
         white = replace(surface, material=replace(surface.material, albedo=np.ones(3)))
         light = direct_linear(white, lights, tree, points, normals, ambient * openness[id(surface)])
         levels.append(light.max(axis=1))
-        weights.append(share * areas.sum() / share.sum())
     if not levels:
         return 1.0
-    levels, weights = np.concatenate(levels), np.concatenate(weights)
-    order = np.argsort(levels)
-    total = np.cumsum(weights[order])
-    found = levels[order][np.searchsorted(total, total[-1] * REFERENCE_LIGHT / 100)]
+    found = np.percentile(np.concatenate(levels), REFERENCE_LIGHT)
     return float(found) if found > 0 else 1.0
 
 
