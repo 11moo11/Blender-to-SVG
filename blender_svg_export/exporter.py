@@ -98,7 +98,8 @@ def smooth_groups(faces):
             a, b = face.points[j], face.points[(j + 1) % len(face.points)]
             others = edges.setdefault((face.owner, face.material.name, key), [])
             for other in others:
-                if all(at(curved[other], p).dot(at(face, p)) > 0.9999 for p in (a, b)):
+                if (face.stray or curved[other].stray
+                        or all(at(curved[other], p).dot(at(face, p)) > 0.9999 for p in (a, b))):
                     parent[root(i)] = root(other)
             others.append(i)
     return {id(face): root(i) for i, face in enumerate(curved)}
@@ -1004,8 +1005,11 @@ def draw_form(number, layer, under, over, floor, shaded, camera, verts, defs):
     return "".join(elements) + "</g>"
 
 
-def contour_bands(grid, colors, level):
-    """Nested shapes [(loops, colour)] of rising light; the first is everything."""
+def contour_bands(grid, colors, level, weights=None):
+    """Nested shapes [(loops, colour)] of rising light; the first is everything.
+
+    `weights` (N, 3), if given, says which pixels of a band its colour is judged by.
+    """
     low, high = float(level.min()), float(level.max())
     count = int(min(max(math.ceil((high - low) / BAND_STEP), 3), MOST_BANDS))
     field, known = np.zeros(grid.shape), np.zeros(grid.shape)
@@ -1017,7 +1021,12 @@ def contour_bands(grid, colors, level):
     edges = low + (high - low) * np.arange(count + 1) / count
     which = np.clip(np.searchsorted(edges, smoothed, side="right") - 1, 0, count - 1)
 
-    bands = [(None, colors[which == 0].mean(axis=0) if (which == 0).any() else colors[np.argmin(level)])]
+    def colour(own):
+        if weights is None:
+            return colors[own].mean(axis=0)
+        return (weights[own] * colors[own]).sum(axis=0) / weights[own].sum(axis=0)
+
+    bands = [(None, colour(which == 0) if (which == 0).any() else colors[np.argmin(level)])]
     for step in range(1, count):
         own = which == step
         if not own.any():
@@ -1030,7 +1039,7 @@ def contour_bands(grid, colors, level):
             if len(simple) >= 3:
                 loops.append(grid.origin + (simple - 0.5) * grid.step)
         if loops:
-            bands.append((loops, colors[own].mean(axis=0)))
+            bands.append((loops, colour(own)))
     return bands
 
 
@@ -1112,7 +1121,7 @@ def bounce_layers(scene, camera, visible, view, entries, lights, tree, verts, ba
     height, width = image.shape[:2]
     numbers = {id(s): i for i, s in enumerate(visible)}
     owners = [numbers.get(id(surface), -1) for _, surface in entries]
-    positions, ids = bounce.surface_map(camera, view, owners, width, height)
+    positions, ids, depth = bounce.surface_map(camera, view, owners, width, height)
     interior = bounce.inner(ids)
 
     # What the direct layers already show at every pixel, through the view transform.
@@ -1135,10 +1144,27 @@ def bounce_layers(scene, camera, visible, view, entries, lights, tree, verts, ba
 
     defs, groups = [], {"Bounced": [], "Bounced_detail": []}
     step = camera.width / width
+    rounded = set()
+    if not solid:
+        area, curved = Counter(), Counter()
+        for surface in visible:
+            size = region_area(verts, surface.cells)
+            area[surface.owner] += size
+            curved[surface.owner] += size if surface.smooth else 0
+        rounded = {owner for owner in area if curved[owner] > 0.5 * area[owner]}
+        paints = {}  # the light shows differently on each material, so they part too
+        for surface in visible:
+            if surface.owner in rounded:
+                paints.setdefault((surface.owner, surface.material.name), []).append(surface)
+        for _, surfaces in sorted(paints.items()):
+            drawn, gradients = bounce_form(camera, surfaces, verts, under, image,
+                                           ids, numbers, depth, positions, interior & smooth)
+            groups["Bounced"] += drawn
+            defs += gradients
     rng = np.random.default_rng(3)
     for number, surface in enumerate(visible):
         loops = region_loops(verts, surface.cells)
-        if not loops or not surface.material.albedo.any():
+        if not loops or not surface.material.albedo.any() or surface.owner in rounded:
             continue
         mine = ids == number
         for choice in (mine & interior & smooth, mine & interior, mine):
@@ -1242,6 +1268,90 @@ def bounce_layers(scene, camera, visible, view, entries, lights, tree, verts, ba
             lines.extend(paths)
             lines.append("</g>")
     return defs, lines
+
+
+def bounce_form(camera, surfaces, verts, under, image, ids, numbers, depth, positions, sound):
+    """(svg elements, gradients) for the bounced light on one rounded or rough object.
+
+    Its many surfaces are no guide to where the light changes, so the light is
+    read from the render across the whole object, parted only where one thing
+    stands in front of another: one flat fill or gradient where that is true to
+    it, and otherwise soft bands.
+    """
+    surfaces = [s for s in surfaces if s.material.albedo.any()]
+    if not surfaces:
+        return [], []
+    mask = np.isin(ids, [numbers[id(s)] for s in surfaces])
+    if not mask.any():
+        return [], []
+    height, width = ids.shape
+    step = np.array((camera.width / width, camera.height / height))
+    labels = bounce.regions(mask, depth)
+
+    cells = [cell for s in surfaces for cell in s.cells]
+    where = np.clip((verts[np.array(cells)].mean(axis=1) / step).astype(int), 0, (width - 1, height - 1))
+    found = labels[where[:, 1], where[:, 0]]
+    missed = np.nonzero(found < 0)[0]
+    if len(missed):  # slivers between pixel centres go with the nearest pixel
+        rows, cols = np.nonzero(mask)
+        for i in missed:
+            j = np.argmin((cols - where[i, 0]) ** 2 + (rows - where[i, 1]) ** 2)
+            found[i] = labels[rows[j], cols[j]]
+
+    room = np.clip(1 - under, 0, 1)
+    missing = np.clip((image - under) / np.maximum(room, 0.06), 0, 1)
+    # Pixels on edges are a mixture, so they say little where others can.
+    weights = (room ** 2 + 0.002) * np.where(sound & mask, 1.0, 0.02)[..., None]
+    number = numbers[id(surfaces[0])]
+    elements, defs = [], []
+    for part, label in enumerate(np.unique(found)):
+        loops = region_loops(verts, [cells[i] for i in np.nonzero(found == label)[0]])
+        if not loops:
+            continue
+        rows, cols = np.nonzero(labels == label)
+        top, left = max(rows.min() - 6, 0), max(cols.min() - 6, 0)
+        box = (slice(top, rows.max() + 7), slice(left, cols.max() + 7))
+        colors = bounce.soften(missing[box], weights[box], labels[box] == label)[rows - top, cols - left]
+        shown, seen = weights[rows, cols], room[rows, cols]
+        typical = (shown * colors).sum(axis=0) / shown.sum(axis=0)
+        level = colors @ LUMINANCE
+        if (colors * seen).max() < 1 / 255:
+            continue
+        name = svg_id("BL", "Bounce", surfaces[0].object_name, number, part)
+        fill = None
+        if len(rows) < 40 or np.ptp(np.percentile(colors * seen, (2, 98), axis=0), axis=0).max() <= bounce.CLOSE:
+            fill = hex_color(typical)
+        else:
+            keep = np.random.default_rng(3).choice(len(rows), min(len(rows), bounce.MAX_PIXELS), replace=False)
+            samples = positions[rows[keep], cols[keep]]
+            trust = shown[keep].mean(axis=1)
+            target = np.clip(level[keep] / max(float(level.max()), 1e-3), 0, 1)
+            guesses = bounce.guesses_for(samples, trust, [], fit_guesses(samples, target, trust))
+            fitted = fit_shape(surfaces[0], samples, target, trust, guesses, smooth=bounce.SMOOTH)
+            stops = gradient.stops_for(fitted, samples, colors[keep], trust, smooth=bounce.SMOOTH)
+            offsets = gradient.offsets_at(fitted[0], samples)
+            drawn = np.column_stack([np.interp(offsets, gradient.OFFSETS, c) for c in stops.T])
+            if np.percentile((np.abs(drawn - colors[keep]) * seen[keep]).max(axis=1), 97) <= bounce.CLOSE:
+                gradient_name = svg_id("BL", "Grad", "Bounce", number, part)
+                defs.append(gradient_def(gradient_name, fitted, stops))
+                fill = "url(#%s)" % gradient_name
+        if fill is not None:
+            elements.append('<path id="%s" fill="%s" fill-rule="evenodd" d="%s"%s/>' % (
+                name, fill, path_data(loops), seam_stroke(surfaces[0], fill)))
+            continue
+
+        grid = Grid(np.zeros(2), step, (height, width), rows, cols, None, None, None)
+        bands = contour_bands(grid, colors, level, shown)
+        clip_name = svg_id("BL", "Clip", "Bounce", number, part)
+        grown = path_data([geometry.grow(loop, 0.5) for loop in loops])
+        defs.append('<clipPath id="%s"><path clip-rule="evenodd" d="%s"/></clipPath>' % (clip_name, grown))
+        group = ['<g id="%s" clip-path="url(#%s)">' % (name, clip_name),
+                 '<path fill="%s" fill-rule="evenodd" d="%s"/>' % (
+                     hex_color(bands[0][1]), path_data([geometry.grow(loop, 2.0) for loop in loops]))]
+        group += ['<path fill="%s" fill-rule="evenodd" d="%s"/>' % (hex_color(colour), path_data(outlines))
+                  for outlines, colour in bands[1:]]
+        elements.append("".join(group) + "</g>")
+    return elements, defs
 
 
 def output_paths(path, lighting, solid=False, paint_under=True):

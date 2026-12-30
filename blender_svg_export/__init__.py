@@ -2,7 +2,7 @@
 
 bl_info = {
     "name": "SVG Light Export",
-    "version": (0, 13, 4),
+    "version": (0, 14, 0),
     "blender": (4, 2, 0),
     "location": "View3D > Sidebar > SVG Export",
     "description": "Camera view to layered SVG with gradient or solid lighting",

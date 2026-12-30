@@ -10,6 +10,8 @@ import numpy as np
 from mathutils import Vector
 
 MESHABLE = {"MESH", "CURVE", "FONT", "SURFACE", "META"}
+STRAY = 0.002  # a flat face smaller than this share of a curved mesh belongs to the curve
+MOSTLY_CURVED = 0.7
 CURVED = 0.99996  # a corner normal half a degree off its face means smooth shading
 # Where each kind of shader takes its colour from.
 COLOUR_INPUTS = {"BSDF_PRINCIPLED": "Base Color", "BSDF_METALLIC": "Base Color", "EMISSION": "Color",
@@ -43,6 +45,7 @@ class Face:
     casts: bool
     normals: list = None  # one per point, only where Blender shades the face as curved
     source: tuple = None  # (mesh copy, object colour, world matrix), only for materials to be rendered
+    stray: bool = False  # a lone flat face in a curved mesh, shaded along with its neighbours
 
 
 @dataclass
@@ -250,6 +253,12 @@ def collect_faces(depsgraph, warnings, copies):
             triangles.setdefault(triangle.polygon_index, []).append((list(triangle.vertices), list(triangle.loops)))
         turn = matrix.to_3x3().inverted_safe().transposed()
         corner_normals = mesh.corner_normals
+        # Smooth, sharp and custom normals all show up in the corner normals.
+        bent = [any(corner_normals[i].vector.dot(p.normal) < CURVED for i in p.loop_indices) for p in mesh.polygons]
+        # Scanned and sculpted meshes have small flat faces here and there. Taken
+        # as walls of their own, they show as pale or dark chips.
+        sizes = [p.area for p in mesh.polygons]
+        small = STRAY * sum(sizes) if sum(bent) > MOSTLY_CURVED * len(bent) else 0.0
         for polygon in mesh.polygons:
             corners = list(polygon.vertices)
             index = polygon.material_index
@@ -257,8 +266,8 @@ def collect_faces(depsgraph, warnings, copies):
             key = mat.name_full if mat else ""
             if key not in materials:
                 materials[key] = material_info(mat.original if mat else None, warnings)
-            # Smooth, sharp and custom normals all show up in the corner normals.
-            curved = any(corner_normals[i].vector.dot(polygon.normal) < CURVED for i in polygon.loop_indices)
+            stray = not bent[polygon.index] and sizes[polygon.index] < small
+            curved = bent[polygon.index] or stray
             # A bent or curved face is not one plane: use the triangles Blender renders.
             if not curved and _is_flat([coords[i] for i in corners]):
                 pieces = [(corners, None)]
@@ -280,7 +289,7 @@ def collect_faces(depsgraph, warnings, copies):
                     kept = kept or keep_mesh(obj, mesh, copies)
                     source = (*kept, matrix)
                 faces.append(Face(obj.name, owner, materials[key], points, normal, keys, draws, casts,
-                                  normals, source))
+                                  normals, source, stray))
         obj.to_mesh_clear()
     return faces
 

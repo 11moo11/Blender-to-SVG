@@ -72,6 +72,7 @@ shape and the light still falls on it.
 | `BL-Spot-…` (inside a spotlight) | A clipping group: the falloff gradient, with the cone edge gradient set to Multiply above it |
 | `BL-Form-…` (on smooth-shaded objects) | Where one gradient cannot follow the form: nested flat bands (`BL-Band-…`) that wrap around it, clipped to the object |
 | `BL-Light-Bounced`, `BL-Light-Bounced_detail` | Bounced version only, set to Screen. Lower their opacity for less bounce |
+| `BL-Bounce-…` (inside `BL-Light-Bounced`) | The bounce on one rounded or rough object: a fill, a gradient, or soft nested bands |
 
 Shadows are cut out of the light shapes, with hard edges.
 
@@ -111,8 +112,9 @@ as a single outline filled with gradients.
 ## What is not (yet)
 
 - Soft shadows, specular highlights and reflections
-- Bounced light is approximated with a few gradients per surface (one flat or
-  simple fill on small facets), so fine contact shading is softened
+- Bounced light is approximated: on flat surfaces with a few gradients each,
+  and on rounded or rough objects with soft bands read from the render across
+  the whole object, so fine contact shading is softened
 - Area lights and world textures
 - Photographic texture detail. The traced layer turns it into flat colour
   shapes; without them, a textured object has one average colour
